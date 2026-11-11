@@ -453,7 +453,7 @@
     const root = svgEl("svg", { viewBox: `0 0 ${RING_BOX} ${RING_BOX}`, role: "img", "aria-label": "各磁盘的已用空间比例，数字见右边的列表" });
     const settle = [];
     shown.forEach((pair, i) => {
-      const { volume, cmp, b } = pair;
+      const { volume, space } = pair;
       const snap = L.selectedSnapshot(pair);
       const total = snap?.total_bytes;
       const free = snap?.free_bytes;
@@ -462,7 +462,7 @@
       root.append(circle("ring-track"));
       if (!total || free == null) return;
       const usedAll = percent(total - free, total);
-      const grew = cmp && cmp.usedDelta > 0 ? percent(cmp.usedDelta, total) : 0;
+      const grew = space && space.usedDelta > 0 ? percent(space.usedDelta, total) : 0;
       const base = usedAll - grew;
       const used = circle("ring-used");
       used.style.stroke = volume.connected ? diskColor(volume) : "var(--neutral)";
@@ -500,7 +500,7 @@
   }
 
   function diskRow(pair) {
-    const { volume, cmp, reason, b } = pair;
+    const { volume, cmp, space, reason } = pair;
     const snap = L.selectedSnapshot(pair);
     const total = snap?.total_bytes;
     const free = snap?.free_bytes;
@@ -511,9 +511,9 @@
       el("span", { class: "disk-letter", text: `${snap ? snap.letter : volume.letter}:` }),
       el("span", { class: "disk-label", text: label }));
     let changeText;
-    if (cmp) {
-      top.append(el("span", { class: cmp.usedDelta === 0 ? "disk-change none" : "disk-change", text: L.formatDelta(cmp.usedDelta) }));
-      changeText = `和 ${L.formatDay(cmp.snapA.taken_at)} 相比 ${L.formatDelta(cmp.usedDelta)}`;
+    if (space) {
+      top.append(el("span", { class: space.usedDelta === 0 ? "disk-change none" : "disk-change", text: L.formatDelta(space.usedDelta) }));
+      changeText = `和 ${L.formatDay(space.snapA.taken_at)} 相比 ${L.formatDelta(space.usedDelta)}`;
     } else {
       const once = volume.connected ? "第一次扫描" : "只扫描过一次";
       top.append(el("span", { class: "disk-change none", text: pair.summary ? "仅保留摘要" : reason === "first" ? once : "没有可比的历史" }));
@@ -525,15 +525,15 @@
       const pct = (x) => `${Math.max(0, percent(x, total)).toFixed(2)}%`;
       const usedBar = el("span", { class: "used" });
       rail.append(usedBar);
-      if (cmp && cmp.usedDelta > 0) {
-        usedBar.style.width = pct(used - cmp.usedDelta);
+      if (space && space.usedDelta > 0) {
+        usedBar.style.width = pct(used - space.usedDelta);
         const grew = el("span", { class: "grew" });
-        grew.style.width = `max(3px, ${pct(cmp.usedDelta)})`;
+        grew.style.width = `max(3px, ${pct(space.usedDelta)})`;
         rail.append(grew);
-      } else if (cmp && cmp.usedDelta < 0) {
+      } else if (space && space.usedDelta < 0) {
         usedBar.style.width = pct(used);
         const shrank = el("span", { class: "shrank" });
-        shrank.style.width = `max(3px, ${pct(-cmp.usedDelta)})`;
+        shrank.style.width = `max(3px, ${pct(-space.usedDelta)})`;
         rail.append(shrank);
       } else {
         usedBar.style.width = pct(used);
@@ -545,6 +545,7 @@
       el("span", { text: total ? `可用 ${L.formatBytes(free)}` : "" }));
 
     const notes = [];
+    if (snap?.skipped_elsewhere > 0) notes.push(el("p", { class: "disk-note", text: "有条目未能读取，文件和目录占用只包含已读取部分。" }));
     if (pair.carried && snap) notes.push(el("p", { class: "disk-note", text: `所选时间没有新的结果，沿用 ${L.formatDate(snap.taken_at)} 的${pair.summary ? "摘要" : "扫描"}。` }));
     if (pair.summary) {
       notes.push(el("p", { class: "disk-note calm", text: `${L.formatDate(snap.taken_at)}${snap.files != null ? `，${L.formatCountOf(snap.files, "个文件")}` : ""}${snap.dirs != null ? `，${L.formatCountOf(snap.dirs, "个目录")}` : ""}。` }));
@@ -600,7 +601,7 @@
         type: "button", class: "fact", title: `在地图中打开：${full}`, onclick: () => browseTo(top.pair.volume.key, top.node, true),
       }, ...fact("最占地方的目录", top.size, L.formatBytes, full.slice(full.lastIndexOf("\\") + 1))));
     }
-    const kind = merged && merged.kinds.find((k) => k.kind !== "other");
+    const kind = merged && merged.kinds[0];
     if (kind) {
       tiles.push(el("button", {
         type: "button", class: "fact", title: `筛选${L.kindLabel(kind.kind)}`, onclick: () => pickKind(kind.kind, true),
@@ -1133,12 +1134,16 @@
 
   function renderLargest(merged) {
     if (!merged || !merged.files.length) return null;
+    const retainedKinds = new Set(merged.files.map((f) => f.kind));
+    const kinds = merged.kinds.filter((k) => retainedKinds.has(k.kind));
+    const missingKind = merged.kinds.find((k) => k.kind === ui.kind && !retainedKinds.has(k.kind));
+    if (missingKind) kinds.unshift(missingKind);
     const chips = el("div", { class: "chips", role: "group", "aria-label": "按类型筛选" },
       el("button", {
         type: "button", class: "chip press", text: "全部", "aria-pressed": String(ui.kind === null),
         onclick: () => { ui.kind = null; ui.filesOpen = 12; replaceSection("largest", renderLargest(merged)); replaceSection("kinds", renderKinds(merged)); },
       }),
-      ...merged.kinds.filter((k) => merged.files.some((f) => f.kind === k.kind)).map((k) => el("button", {
+      ...kinds.map((k) => el("button", {
         type: "button", class: "chip press", "aria-pressed": String(ui.kind === k.kind), onclick: () => pickKind(k.kind),
       }, colored(el("i"), kindColor(k.kind)), L.kindLabel(k.kind))));
     const list = ui.kind ? merged.files.filter((f) => f.kind === ui.kind) : merged.files;
@@ -1171,7 +1176,7 @@
     return el("section", { id: "largest" },
       el("h2", { text: "最大的文件" }),
       chips,
-      el("div", { class: "group" }, ...(rows.length ? rows : [el("div", { class: "empty", text: "这一类没有大文件。" })])));
+      el("div", { class: "group" }, ...(rows.length ? rows : [el("div", { class: "empty", text: "本报告未收录这类文件的明细。文件类型中的占用来自汇总统计；这里只保留部分大文件。" })])));
   }
 
   const kindColor = (kind) => (kind === "other" ? "var(--neutral)" : seriesColor(L.kindIndex(kind)));
@@ -1382,7 +1387,10 @@
       if (!pair.cmp) continue;
       const changes = pair.volume.file_changes[pair.cmp.snapB.id];
       const letter = pair.cmp.snapB.letter;
-      if (!changes) continue;
+      if (!changes) {
+        reasons.push(`${letter}: 未保留这两次扫描之间的文件明细，仍可比较目录。`);
+        continue;
+      }
       if (changes.unavailable) {
         reasons.push(`${letter}: ${changes.unavailable}，这里只比较目录。`);
         continue;
@@ -1470,7 +1478,7 @@
     const speed = L.forecastLine(volume.letter, forecast);
     const box = colored(el("div", { class: "trend" },
       el("h3", { text: `${volume.letter}: 已用空间 ${L.formatBytes(used[used.length - 1])}` }),
-      speed ? el("p", { class: "trend-speed", text: speed }) : null,
+      el("p", { class: "trend-speed", text: speed || "当前文件系统和容量下的样本不足，或近期未持续增长，暂不预测写满时间。" }),
       chart,
       el("div", { class: "trend-range" },
         el("span", { text: dayOf(first) }),
@@ -1510,9 +1518,9 @@
     if (!volumes.length) return null;
     const choices = scanChoices();
     /* The selected result remains the endpoint even when it is only a summary. */
-    const compared = pairs.filter((p) => p.cmp);
-    const fromIds = new Set(compared.map((p) => p.cmp.snapA.id));
-    const toIds = new Set(ui.to ? [ui.to] : compared.map((p) => p.cmp.snapB.id));
+    const compared = pairs.map((p) => p.space || p.cmp).filter(Boolean);
+    const fromIds = new Set(compared.map((c) => c.snapA.id));
+    const toIds = new Set(ui.to ? [ui.to] : compared.map((c) => c.snapB.id));
     const rows = choices.map((choice) => {
       const parts = [];
       for (const volume of volumes) {
@@ -1571,7 +1579,7 @@
     const scanned = table.sizes[b][0] ?? snap.bytes;
     const used = snap.total_bytes - snap.free_bytes;
     const statusParts = [L.engineName(snap.engine), `用时 ${L.formatSeconds(snap.seconds)}`];
-    statusParts.push(unreadCount ? `${unreadCount} 个目录未能读取` : "所有目录都已读取");
+    statusParts.push(snap.skipped_elsewhere > 0 ? "部分条目未能读取，位置未知" : unreadCount ? `${unreadCount} 个目录未能读取` : "所有目录都已读取");
 
     const facts = el("dl", { class: "fact-list" },
       el("dt", { text: "扫描时间" }), el("dd", { text: L.formatDate(snap.taken_at) }),
@@ -1581,6 +1589,7 @@
       el("dt", { text: "系统已用" }), el("dd", { text: L.formatBytes(used) }));
 
     const body = el("div", { class: "detail-body" }, facts);
+    if (pair.space && !cmp) body.append(el("p", { text: `和 ${L.formatDate(pair.space.snapA.taken_at)} 相比：系统已用空间变化 ${L.formatDelta(pair.space.usedDelta)}。${L.reasonText(pair.reason)}` }));
     if (cmp) {
       body.append(el("p", { text: `和 ${L.formatDate(cmp.snapA.taken_at)} 相比：系统已用空间变化 ${L.formatDelta(cmp.usedDelta)}，能归到目录的变化 ${L.formatDelta(cmp.attributed)}。两者不同是正常的：卷影副本、未读取的目录和系统元数据都会影响前者。` }));
     }
@@ -1632,10 +1641,10 @@
       el("div", { class: "group" }, el("div", { class: "footprint" },
         el("div", { class: "footprint-total" },
           el("b", { text: L.formatBytes(f.total) }),
-          el("span", { text: `上限 ${L.formatBytes(f.limit)}，用多久都不会超过` })),
+          el("span", { text: `日常占用目标 ${L.formatBytes(f.limit)} 以内` })),
         barBox,
         el("div", { class: "footprint-keys" }, ...parts.map(([name, size, color]) => el("span", { class: "key" }, colored(el("i"), color), `${name} ${L.formatBytes(size)}`))),
-        el("p", { class: "footprint-rule", text: `每次扫描后自动清理：完整快照只留最新一份，更早的最多再留 ${Math.max(0, f.keep_snapshots - 1)} 次、只存目录；报告最多留 ${f.keep_reports} 份；${f.records_kept ? `${L.formatCount(f.records_kept)} 条` : ""}长期记录一直保留，越久越稀疏，只占几百 KB。放不下时先删最旧的。` }))));
+        el("p", { class: "footprint-rule", text: `每盘最多保留 ${f.keep_snapshots} 次快照，各扫描方式的最新一份保留文件明细；报告最多留 ${f.keep_reports} 份。空间紧张时优先保留两次目录快照，仍放不下时保留摘要。${f.records_kept ? `${L.formatCount(f.records_kept)} 条` : ""}长期记录随时间变稀疏。超大卷或异常中断时可能暂时超过占用目标。` }))));
   }
 
   /* ---- The AI sheet ---- */

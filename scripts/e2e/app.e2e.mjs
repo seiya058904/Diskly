@@ -334,7 +334,7 @@ async function basic() {
     assert.equal(JSON.parse(readFileSync(join(dataDir, "settings.json"), "utf8")).theme, "light");
     await page.click('input[name="theme"][value="dark"]');
     await sleep(200);
-    assert.match(await screen(), /用多久都不会超过/);
+    assert.match(await screen(), /日常占用目标/);
     assert.match(await screen(), /程序位置/);
     capture("07-settings-dark");
     await page.press("Escape", "Escape", 27);
@@ -436,7 +436,7 @@ async function uacAccept() {
     const data = reportData(run);
     const pairs = lib.withComparisons(lib.resolvePairs(data.volumes));
     assert.ok(pairs.every((p) => !p.cmp && p.reason === "engine"));
-    assert.equal(lib.headline(pairs).title, "这次无法比较目录变化");
+    assert.ok(pairs.every((p) => p.space), "system totals still compare across engines");
   });
   write("second\\more.bin", 77 * MB);
   await check("a second fast scan reports a known change exactly", async () => {

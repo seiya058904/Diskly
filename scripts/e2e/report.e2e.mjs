@@ -3,6 +3,7 @@
 // Make the pages first with scripts/demo/demo-data.js and the render_report example.
 
 import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileUrl, launchBrowser } from "./cdp.mjs";
 
@@ -362,9 +363,9 @@ try {
   await check("it says what Diskly itself takes, against the limit", async () => {
     await openClean("normal");
     const shown = await text("#footprint");
-    assert.ok(shown.includes("28.0 MB") && shown.includes("上限 50.0 MB"));
+    assert.ok(shown.includes("28.0 MB") && shown.includes("日常占用目标 50.0 MB"));
     assert.ok(shown.includes("程序") && shown.includes("快照") && shown.includes("报告"));
-    assert.ok(shown.includes("长期记录一直保留"));
+    assert.ok(shown.includes("长期记录随时间变稀疏"));
   });
 
   await check("a disk whose earlier snapshot had to go is not called new", async () => {
@@ -429,13 +430,49 @@ try {
     assert.ok((await text("#trust")).includes("这不是空间被释放了"));
   });
 
-  await check("scans made in different ways are not compared", async () => {
+  await check("different engines still compare system totals, without attributing folders", async () => {
     await openClean("engines");
-    assert.equal(await text("h1"), "这次无法比较目录变化");
+    assert.equal(await text("h1"), "C: 比上次多用了 12.0 GB");
     assert.match(await text(".hero p"), /不同的扫描方式/);
     assert.equal(await count(".changes"), 0);
-    assert.ok((await text("#disks")).includes("没有可比的历史"));
+    assert.ok((await text("#disks")).includes("+12.0 GB"));
+    assert.equal(await count("#history .scan-role.on"), 2, "system totals keep both endpoints marked");
     assert.ok((await text("#folders")).includes("Users"), "the sizes are still there");
+    await page.click("#open-ai");
+    assert.match(await text("#ai-preview"), /系统已用空间变化 \+12.0 GB/);
+    assert.doesNotMatch(await text("#ai-preview"), /释放最多的目录|变大最多的目录/);
+  });
+
+  await check("unlocated read failures never look like freed space, including in AI text", async () => {
+    await openClean("partial-entry");
+    assert.match(await text("h1"), /几乎没有变化/);
+    assert.match(await text("#disks"), /位置未知/);
+    assert.equal(await count("#changes"), 0);
+    assert.doesNotMatch(await text("#app"), /−8.0 GB|所有目录都已读取|释放最多/);
+    await page.click("#open-ai");
+    assert.match(await text("#ai-preview"), /系统已用空间变化 没有变化/);
+    assert.doesNotMatch(await text("#ai-preview"), /−8.0 GB|释放最多/);
+  });
+
+  await check("a format keeps the historical chart but restarts its forecast", async () => {
+    await openClean("forecast-reset");
+    assert.equal(await count(".trend svg"), 1);
+    assert.match(await text(".trend-speed"), /暂不预测/);
+    assert.doesNotMatch(await text(".trend-speed"), /每月多用|个月.*写满/);
+  });
+
+  await check("a type without retained files stays selected and explains missing details", async () => {
+    await openClean("normal");
+    assert.match(await text("#facts"), /占用最多的类型109 GB其他/);
+    await page.click('.segments[aria-label="选择磁盘"] button:nth-child(2)');
+    await page.eval('[...document.querySelectorAll("#kinds .kind-row")].find((r) => r.textContent.includes("开发文件")).click()');
+    assert.equal(await text('#largest .chip[aria-pressed="true"]'), "开发文件");
+    assert.equal(await text("#largest .chip:nth-child(2)"), "开发文件", "an empty selection remains visible next to All on narrow screens");
+    assert.match(await text("#largest .empty"), /未收录.*明细/);
+    assert.match(await text("#kinds"), /7.4 GB/);
+    await page.click("#largest .chip");
+    assert.equal(await text('#largest .chip[aria-pressed="true"]'), "全部");
+    assert.ok(await count("#largest .item") > 0);
   });
 
   await check("a first scan is a baseline, with sizes and no changes", async () => {
@@ -495,7 +532,7 @@ try {
 
   await check("no horizontal scrolling at any width, in any state", async () => {
     await page.media({ reducedMotion: "reduce" });
-    for (const scenario of ["normal", "historical", "legacy", "same-second", "leaf-edges", "archived", "run-only", "walk-unknown", "hostile", "engines", "first", "pruned"]) {
+    for (const scenario of ["normal", "historical", "legacy", "same-second", "leaf-edges", "archived", "run-only", "walk-unknown", "partial-entry", "forecast-reset", "hostile", "engines", "first", "pruned"]) {
       for (const width of [1920, 1280, 900, 760, 480, 360, 320]) {
         await page.viewport(width, 800);
         await page.goto(url(scenario));
@@ -509,7 +546,8 @@ try {
     for (const scale of [1, 1.5, 2]) {
       await page.viewport(1280, 900, scale);
       await page.goto(url("normal"));
-      assert.equal(await page.eval("window.devicePixelRatio"), scale);
+      const actual = await page.eval("window.devicePixelRatio");
+      assert.ok(Math.abs(actual - scale) < 1e-6, `pixel ratio ${actual}, expected ${scale}`);
       assert.equal(await page.eval("document.documentElement.scrollWidth - document.documentElement.clientWidth"), 0);
     }
   });
@@ -557,6 +595,72 @@ try {
     assert.ok(ms < 500, `redrawing took ${Math.round(ms)} ms`);
     const nodes = await page.eval("JSON.parse(document.getElementById('diskly-data').textContent).volumes[0].table.names.length");
     assert.ok(nodes >= 20000, `only ${nodes} folders`);
+  });
+  await check("the launcher retries saved reports without scanning and retains the error stage", async () => {
+    const source = (name) => readFileSync(new URL(`../../app/ui/${name}`, import.meta.url), "utf8");
+    const bridge = () => {
+      window.__fixture = { calls: [], failure: null, hold: false, release: null };
+      window.__TAURI__ = {
+        core: {
+          Channel: class {},
+          invoke: async (command, args) => {
+            const f = window.__fixture;
+            f.calls.push({ command, args });
+            if (command === "home") return {
+              volumes: [{ letter: "T", label: "Test", total_bytes: 100, free_bytes: 50 }],
+              settings: { scan_mode: "fast", theme: "dark" }, last_run: null,
+              data_folder: "test", program: "test", footprint: null, version: "test", mica: false,
+            };
+            if (command === "list_runs") return [{ scan_id: "history-scan", started_at: 1, seconds: 1, availability: "saved", volumes: [{ letter: "T", status: "complete", stored: true }] }];
+            if (command === "open_report") {
+              if (f.hold) await new Promise((resolve) => { f.release = resolve; });
+              if (f.failure) throw f.failure;
+            }
+          },
+        },
+        window: { getCurrentWindow: () => ({ close() {}, minimize() {} }) },
+      };
+    };
+    const html = source("index.html")
+      .replace('<link rel="stylesheet" href="tokens.css">', `<style>${source("tokens.css")}</style>`)
+      .replace('<link rel="stylesheet" href="app.css">', `<style>${source("app.css")}</style>`)
+      .replace('<script src="app.js"></script>', `<script>(${bridge.toString()})();</script><script>${source("app.js")}</script>`);
+    mkdirSync(out, { recursive: true });
+    const fixture = join(out, "launcher-fixture.html");
+    writeFileSync(fixture, html);
+    await page.viewport(420, 600);
+    await page.goto(fileUrl(fixture));
+    await page.waitFor('document.getElementById("scan-button")');
+    for (const stage of ["open", "generate"]) {
+      await page.eval(`onScanEvent({kind:"finished",scan_id:"saved-scan",seconds:1,cancelled:false,stored:1,declined:false,error:null,report_error:{stage:${JSON.stringify(stage)},message:"fixture report failure"}})`);
+      await page.waitFor('document.querySelector(".lead").textContent.includes("fixture report failure")');
+      assert.match(await text(".lead"), stage === "open" ? /扫描完成，报告未能打开/ : /扫描已保存，报告未能生成/);
+      assert.match(await text(".nav-row"), stage === "open" ? /重试打开报告/ : /重新生成报告/);
+      await page.screenshot(join(out, `launcher-report-${stage}-failure.png`));
+      await page.eval('__fixture.hold = true; openReport("saved-scan"); openReport("saved-scan");');
+      assert.equal(await page.eval('__fixture.calls.filter(c => c.command === "open_report").length'), stage === "open" ? 1 : 2);
+      assert.equal(await page.eval('document.getElementById("scan-button").disabled'), true);
+      await page.eval('__fixture.hold = false; __fixture.release();');
+      await page.waitFor('document.querySelector(".lead").textContent.includes("报告已打开")');
+      assert.equal(await page.eval('__fixture.calls.filter(c => c.command === "start_scan").length'), 0);
+    }
+    await page.eval('onScanEvent({kind:"finished",scan_id:"failed",seconds:1,cancelled:false,stored:0,error:"fixture scan failure"})');
+    await page.waitFor('document.querySelector(".lead").textContent.includes("扫描没有完成")');
+    assert.doesNotMatch(await text(".nav-row"), /打开报告|重新生成/);
+
+    await page.eval('show("history")');
+    await page.waitFor('document.querySelector("button.row")');
+    await page.eval('__fixture.failure = {stage:"open",message:"history open failure"}');
+    await page.click("button.row");
+    await page.waitFor('document.querySelector(".lead").textContent.includes("history open failure")');
+    assert.match(await text(".nav-row"), /重试打开报告/);
+    await page.eval('__fixture.failure = null');
+    await page.click(".nav-row .accent");
+    await page.waitFor('document.querySelector(".lead").textContent.includes("报告已打开")');
+    assert.equal(await page.eval('__fixture.calls.filter(c => c.command === "open_report").at(-1).args.scanId'), "history-scan");
+    assert.equal(await page.eval('__fixture.calls.filter(c => c.command === "start_scan").length'), 0);
+    assert.deepEqual(page.consoleErrors, []);
+    await page.screenshot(join(out, "launcher-report-retry.png"));
   });
 } finally {
   stop();

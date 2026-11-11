@@ -137,6 +137,8 @@ Diskly is designed to keep its **total disk footprint below 50 MB** during norma
 2. **Read your report** in the default browser. The first scan establishes a baseline; later scans show changes.
 3. **Explore** by disk, file type and folder. Choose two compatible scans to compare, or copy a reviewed summary for an AI assistant.
 
+If a saved scan's report cannot be generated or opened, retry from the launcher without scanning again.
+
 **Compatibility:** Tested on **Windows 11 x64**. Windows 10 is expected to work, but is not verified here; it will not have the same frosted launcher background. WebView2 is included with Windows 11.
 
 <details>
@@ -162,14 +164,16 @@ Installation itself is per-user. **Fast scanning** is a separate action: a short
 | Permissions | Administrator prompt for each scan | Standard user |
 | Drives | NTFS; other filesystems use fallback | Filesystems accessible to Windows |
 | Coverage | Includes entries ordinary folder traversal may miss | Unreadable folders explicitly marked unknown |
-| Comparison | Compared only with prior fast scans | Compared only with prior normal scans |
+| Folder comparison | Compared only with prior fast scans | Compared only with prior normal scans |
 
 Diskly prioritizes **truthful changes over impressive-looking numbers**:
 
 - Unreadable folders are **unknown, never zero**; they are not counted as space freed.
+- Read failures without a known location disable folder changes. System used-space changes remain available, including across scan modes, when both scans identify the same filesystem.
 - A missing disk retains its previous result instead of appearing emptied. A reformatted disk starts a new history.
 - Cancelled or differently scanned snapshots are not used for misleading folder-to-folder comparisons.
 - Windows' used-space total and scanned folder totals can differ because of hard links, shadow copies and filesystem metadata.
+- Filling forecasts use only a continuous series with the same filesystem identity and capacity. Formatting or resizing starts a new forecast baseline; older records remain in the chart.
 
 <a id="privacy"></a>
 
@@ -184,7 +188,7 @@ The report is a standalone HTML file. **It can contain private folder and file n
 
 Diskly stores its own data in `%LOCALAPPDATA%\Diskly`. On the measured machine, the program was ~8.7 MB, retained data roughly 11–21 MB depending on scan modes, and the WebView2 folder ~2–4 MB.
 
-- **Recent scans:** last three per disk. Older snapshots retain folders rather than full file lists; only the newest scan for each engine keeps its file details.
+- **Recent scans:** up to three per disk. Older snapshots retain folders rather than full file lists; normally the newest scan for each engine keeps its file details. Under storage pressure, Diskly prefers keeping two directory snapshots for comparison over a full file list. If those cannot fit either, it retains summaries and explains unavailable details.
 - **Reports:** last three ready-made reports. Older ones are regenerated from retained data when opened.
 - **Long-term history:** small, gradually thinned records for disk trends. The app limits and cleans only **its own** stored files.
 - **Exception — extremely large volumes:** millions of files may not fit in one full snapshot. A scan may temporarily exceed the 50 MB footprint target; this has not been tested on such a volume.

@@ -376,6 +376,28 @@ const SCENARIOS = {
     return page([v], { consent_declined: true });
   },
 
+  /* An entry failed without a path: even its parent delta is unknown. */
+  "partial-entry": () => {
+    const v = volume("v-guid-c", "C", "Windows", [
+      snapshotView(ids[2], TIMES[2], "C", "Windows", 100 * GB, 50 * GB, 5, 1, { engine: "walk" }),
+      snapshotView(ids[3], TIMES[3], "C", "Windows", 100 * GB, 50 * GB, 4, 1, { engine: "walk", skipped_elsewhere: 1 }),
+    ], tableOf([["Projects", 10 * GB, 2 * GB]], 2));
+    return page([v]);
+  },
+
+  "forecast-reset": () => {
+    const c = cVolume();
+    c.records = [
+      { id: ids[0], at: TIMES[0], letter: "C", total: 1000 * GB, free: 990 * GB, serial: 1 },
+      { id: ids[1], at: TIMES[1], letter: "C", total: 1000 * GB, free: 980 * GB, serial: 1 },
+      { id: ids[3], at: TIMES[3], letter: "C", total: 1000 * GB, free: 100 * GB, serial: 2 },
+    ].map((r) => ({ engine: "mft", files: 1, dirs: 1, top: [], unread_top: [], ...r }));
+    c.snapshots.at(-1).serial = 2;
+    c.snapshots.at(-1).total_bytes = 1000 * GB;
+    c.snapshots.at(-1).free_bytes = 100 * GB;
+    return page([c]);
+  },
+
   /* Only a scan with the other engine to compare with. */
   engines: () => {
     const c = cVolume();

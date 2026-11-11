@@ -83,6 +83,7 @@ const DisklyLib = (() => {
   function pairStatus(a, b) {
     const same = sameVolume(a, b);
     if (same !== "same") return { comparable: false, reason: same };
+    if (a.skipped_elsewhere > 0 || b.skipped_elsewhere > 0) return { comparable: false, reason: "incomplete" };
     if (a.engine !== b.engine) return { comparable: false, reason: "engine" };
     return { comparable: true, reason: null };
   }
@@ -93,6 +94,7 @@ const DisklyLib = (() => {
     reformatted: "这块磁盘在两次扫描之间被格式化过，旧的结果已不再对应现在的文件。",
     different: "这两次扫描的不是同一个卷。",
     unknown: "无法确认这两次扫描的是同一个卷，所以不做比较。",
+    incomplete: "有条目未能读取且位置未知，目录变化无法可靠计算；这里只比较系统已用空间。",
     "same-scan": "这两个时间之间，它没有新的扫描。",
     pruned: "这块磁盘文件太多，上一次的完整快照放不进 Diskly 的占用上限，所以这次只能看总量变化。",
     order: "起点要早于终点，请重新选择。",
@@ -444,10 +446,28 @@ const DisklyLib = (() => {
 
   const SECONDS_PER_MONTH = 30.44 * 86400;
 
+  function validCapacity(total, free) {
+    return Number.isFinite(total) && total > 0 && Number.isFinite(free) && free >= 0 && free <= total;
+  }
+
   /* How fast a disk is filling, from recent records: a straight line through them.
      null unless there is enough to go on and the disk really is filling. */
   function forecast(records, now) {
-    const recent = (records || []).filter((r) => now - r.at <= 90 * 86400);
+    const list = records || [];
+    const last = list[list.length - 1];
+    if (!last || last.serial == null || !validCapacity(last.total, last.free)) return null;
+    // Only the continuous history of this file system and capacity describes its
+    // current filling rate. A format, resize or unknown identity starts again.
+    let start = list.length;
+    let newerAt = Infinity;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const r = list[i];
+      if (r.serial !== last.serial || r.total !== last.total || !validCapacity(r.total, r.free)
+          || !Number.isFinite(r.at) || r.at > now || r.at > newerAt) break;
+      start = i;
+      newerAt = r.at;
+    }
+    const recent = list.slice(start).filter((r) => now - r.at <= 90 * 86400);
     if (recent.length < 3) return null;
     const span = recent[recent.length - 1].at - recent[0].at;
     if (span < 14 * 86400) return null;
@@ -572,7 +592,7 @@ const DisklyLib = (() => {
   function recordsThrough(volume, snapshot) {
     if (!snapshot) return [];
     const records = volume.records?.length ? volume.records
-      : volume.snapshots.map((s) => ({ id: s.id, at: s.taken_at, total: s.total_bytes, free: s.free_bytes }));
+      : volume.snapshots.map((s) => ({ id: s.id, at: s.taken_at, total: s.total_bytes, free: s.free_bytes, serial: s.serial }));
     const exact = records.findIndex((r) => r.id === snapshot.id);
     if (exact >= 0) return records.slice(0, exact + 1);
     const earlier = records.filter((r) => r.at < snapshot.taken_at);
@@ -609,12 +629,17 @@ const DisklyLib = (() => {
     });
   }
 
-  /* What a pair says: a comparison if it means something, else its reason. */
+  /* System totals are independent of directory coverage and scanning engine. */
   function withComparisons(pairs) {
-    return pairs.map((pair) => ({
-      ...pair,
-      cmp: pair.a >= 0 && pair.b >= 0 && !pair.reason ? compare(pair.volume, pair.a, pair.b) : null,
-    }));
+    return pairs.map((pair) => {
+      const snapA = pair.volume.snapshots[pair.a];
+      const snapB = pair.volume.snapshots[pair.b];
+      const space = pair.a >= 0 && pair.a < pair.b && sameVolume(snapA, snapB) === "same"
+        && validCapacity(snapA.total_bytes, snapA.free_bytes) && validCapacity(snapB.total_bytes, snapB.free_bytes)
+        ? { snapA, snapB, usedDelta: (snapB.total_bytes - snapB.free_bytes) - (snapA.total_bytes - snapA.free_bytes) }
+        : null;
+      return { ...pair, space, cmp: pair.a >= 0 && pair.b >= 0 && !pair.reason ? compare(pair.volume, pair.a, pair.b) : null };
+    });
   }
 
   /* Below this, a change in used space is everyday noise (logs, caches). */
@@ -623,7 +648,7 @@ const DisklyLib = (() => {
   /* The one sentence the report opens with. */
   function headline(pairs, options) {
     const { adjacent = true, now = Date.now() / 1000 } = options || {};
-    const compared = pairs.filter((p) => p.cmp);
+    const compared = pairs.filter((p) => p.space);
     const letters = (list) => list.map((p) => `${p.volume.letter}:`).join("、");
     if (!compared.length) {
       if (pairs.some((p) => p.summary)) return { title: pairs.some((p) => p.b >= 0) ? "部分磁盘仅保留摘要" : "这次扫描仅保留摘要", detail: reasonText("archived") };
@@ -640,38 +665,40 @@ const DisklyLib = (() => {
       return { title: "这次无法比较目录变化", detail: reasonText(scanned.find((p) => p.reason !== "first")?.reason) };
     }
 
-    const base = compared[0].cmp.snapA.taken_at;
+    const base = compared[0].space.snapA.taken_at;
     const since = adjacent ? "比上次" : `比 ${formatDay(base)}`;
     const ago = formatAgo(base, now);
-    const detailTail = adjacent ? `上次扫描是${/^\d/.test(ago) ? " " : ""}${ago}。` : "";
-    const changed = compared.filter((p) => Math.abs(p.cmp.usedDelta) >= QUIET_BYTES);
-    const name = (p) => `${p.cmp.snapB.letter}:`;
+    const limits = compared.filter((p) => !p.cmp).map((p) => `${p.space.snapB.letter}: ${reasonText(p.reason)}`).join("");
+    const detailTail = (adjacent ? `上次扫描是${/^\d/.test(ago) ? " " : ""}${ago}。` : "") + limits;
+    const changed = compared.filter((p) => Math.abs(p.space.usedDelta) >= QUIET_BYTES);
+    const name = (p) => `${p.space.snapB.letter}:`;
 
     if (!changed.length) {
-      const total = compared.reduce((sum, p) => sum + p.cmp.usedDelta, 0);
+      const total = compared.reduce((sum, p) => sum + p.space.usedDelta, 0);
       const subject = compared.length === 1 ? `${name(compared[0])} ` : "";
       const how = total === 0 ? "已用空间没有变化。" : `已用空间相差 ${formatBytes(total)}。`;
       return { title: `${subject}${since}几乎没有变化`, detail: `${how}${detailTail}` };
     }
 
     const verb = (delta) => (delta > 0 ? "多用了" : "少用了");
-    const up = changed.some((p) => p.cmp.usedDelta > 0);
-    const down = changed.some((p) => p.cmp.usedDelta < 0);
+    const up = changed.some((p) => p.space.usedDelta > 0);
+    const down = changed.some((p) => p.space.usedDelta < 0);
     let title;
     if (changed.length === 1) {
-      const { usedDelta } = changed[0].cmp;
+      const { usedDelta } = changed[0].space;
       title = `${name(changed[0])} ${since}${verb(usedDelta)} ${formatBytes(usedDelta)}`;
     } else if (up && down) {
       /* A net figure would hide the disk that filled up: say each one. */
-      title = changed.map((p) => `${name(p)} ${verb(p.cmp.usedDelta)} ${formatBytes(p.cmp.usedDelta)}`).join("，");
+      title = changed.map((p) => `${name(p)} ${verb(p.space.usedDelta)} ${formatBytes(p.space.usedDelta)}`).join("，");
     } else {
-      const total = changed.reduce((sum, p) => sum + p.cmp.usedDelta, 0);
+      const total = changed.reduce((sum, p) => sum + p.space.usedDelta, 0);
       title = `${changed.map(name).join("、")} ${since}共${verb(total)} ${formatBytes(total)}`;
     }
 
     const biggest = (sign) => {
       let top = null;
       for (const pair of compared) {
+        if (!pair.cmp) continue;
         const [first] = hotspots(pair.cmp, sign, 1);
         if (first !== undefined && (!top || Math.abs(pair.cmp.delta[first]) > Math.abs(top.delta))) {
           top = {
@@ -687,7 +714,7 @@ const DisklyLib = (() => {
       const top = wanted ? biggest(sign) : null;
       if (top) parts.push(`${words} ${top.path}，${formatDelta(top.delta)}。`);
     }
-    if (!parts.length) parts.push("变化没有落在能读取的目录里。");
+    if (!parts.length && !limits) parts.push("变化没有落在能读取的目录里。");
     return { title, detail: `${parts.join("")}${detailTail}` };
   }
 
@@ -808,6 +835,7 @@ const DisklyLib = (() => {
       }
       out.push(`已用 ${formatBytes(snap.total_bytes - snap.free_bytes)}，共 ${formatBytes(snap.total_bytes)}，可用 ${formatBytes(snap.free_bytes)}。${snap.file_system || ""}。`);
       out.push(`所选扫描：${formatDate(snap.taken_at)}，${engineName(snap.engine)}，${formatCountOf(snap.files, "个文件")}，${formatCountOf(snap.dirs, "个目录")}。`);
+      if (snap.skipped_elsewhere > 0) out.push(`另有 ${formatCountOf(snap.skipped_elsewhere, "个条目")}未能读取且位置未知，以下文件和目录大小仅为已读取部分。`);
       if (pair.carried) out.push("所选时间没有这块盘的新结果，以上是此前完成的扫描。");
       const insights = volume.insights?.[snap.id];
       if (insights) {
@@ -825,6 +853,10 @@ const DisklyLib = (() => {
         for (const i of big) out.push(`  ${formatBytes(volume.table.sizes[b][i])}  ${redact(displayPath(snap.letter, pathOf(volume.table, i)))}`);
       }
       if (!volume.connected) out.push("这块盘本次未连接，以上是它最后一次扫描的情况。");
+      if (pair.space) {
+        out.push(`对比基准：${formatDate(pair.space.snapA.taken_at)}。`);
+        out.push(`系统已用空间变化 ${formatDelta(pair.space.usedDelta)}。`);
+      }
       if (!pair.cmp) {
         const once = volume.connected ? "这是第一次扫描，还没有可比较的历史。" : "它只扫描过一次，没有可比较的历史。";
         out.push(pair.reason === "first" ? once : `没有目录变化可比较：${reasonText(pair.reason)}`);
@@ -832,8 +864,7 @@ const DisklyLib = (() => {
         continue;
       }
       const { cmp } = pair;
-      out.push(`对比基准：${formatDate(cmp.snapA.taken_at)}。`);
-      out.push(`系统已用空间变化 ${formatDelta(cmp.usedDelta)}；能归到目录的变化 ${formatDelta(cmp.attributed)}。`);
+      out.push(`能归到目录的变化 ${formatDelta(cmp.attributed)}。`);
       const grew = changeLines(pair, 1, redact);
       const shrank = changeLines(pair, -1, redact);
       out.push("变大最多的目录：");

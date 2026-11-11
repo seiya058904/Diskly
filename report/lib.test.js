@@ -195,7 +195,7 @@ test("the sentence about file sizes says how few files hold half the space", () 
 test("a disk that fills steadily gets a forecast, and one that does not gets none", () => {
   const DAY = 86400;
   const now = 1000 * DAY;
-  const at = (days, usedGb) => ({ id: String(days), at: now - days * DAY, engine: "mft", total: 500 * GB, free: (500 - usedGb) * GB, top: [] });
+  const at = (days, usedGb) => ({ id: String(days), at: now - days * DAY, engine: "mft", serial: 1, total: 500 * GB, free: (500 - usedGb) * GB, top: [] });
   const filling = [at(80, 200), at(50, 215), at(20, 230), at(0, 240)];
   const f = lib.forecast(filling, now);
   assert.ok(f.perMonth > 12 * GB && f.perMonth < 18 * GB, String(f.perMonth / GB));
@@ -271,6 +271,57 @@ test("a disk whose earlier snapshots had to go says so, instead of calling it ne
 });
 
 /* ---- Comparing ---- */
+
+test("unlocated read failures never become folder changes or AI advice", () => {
+  for (const failedEnd of [0, 1]) {
+    const snapshots = two();
+    snapshots[failedEnd].skipped_elsewhere = 1;
+    const volume = volumeOf([["Projects", 10 * GB, 2 * GB]], { snapshots });
+    const [pair] = lib.withComparisons(lib.resolvePairs([volume]));
+    assert.equal(pair.reason, "incomplete");
+    assert.equal(pair.cmp, null);
+    assert.equal(pair.space.usedDelta, 10 * GB, "system capacity is independent of enumeration");
+    const prompt = lib.buildPrompt([pair]);
+    assert.match(prompt, /位置未知/);
+    assert.match(prompt, /系统已用空间变化 \+10.0 GB/);
+    assert.doesNotMatch(prompt, /释放最多|变大最多|−8.0 GB/);
+    assert.match(lib.headline([pair]).detail, /位置未知/);
+  }
+});
+
+test("cross-engine totals survive, but another format, bad capacity and reversed time do not compare", () => {
+  const snapshots = two();
+  snapshots[0].engine = "walk";
+  const volume = volumeOf([["Projects", 10 * GB, 2 * GB]], { snapshots });
+  const selected = () => lib.withComparisons(lib.resolvePairs([volume]))[0];
+  assert.equal(selected().space.usedDelta, 10 * GB);
+  assert.equal(selected().cmp, null);
+  assert.match(lib.buildPrompt([selected()]), /系统已用空间变化 \+10.0 GB/);
+  snapshots[1].serial = 2;
+  assert.equal(selected().space, null, "reformatted");
+  snapshots[1].serial = null;
+  assert.equal(selected().space, null, "unknown identity");
+  snapshots[1].serial = 1;
+  snapshots[1].free_bytes = snapshots[1].total_bytes + 1;
+  assert.equal(selected().space, null, "invalid capacity");
+  snapshots[1].free_bytes = 290 * GB;
+  assert.equal(lib.withComparisons(lib.resolvePairs([volume], snapshots[1].id, snapshots[0].id))[0].space, null);
+});
+
+test("a forecast restarts after a format, resize or unknown record, and ignores engine changes", () => {
+  const day = 86400;
+  const at = (i, extra = {}) => ({ id: String(i), at: i * 15 * day, serial: 1, total: 100 * GB, free: (90 - i * 10) * GB, ...extra });
+  const older = [at(0), at(1)];
+  for (const extra of [{ serial: 2 }, { serial: null }, { total: 200 * GB }, { free: -1 }, { free: 101 * GB }]) {
+    assert.equal(lib.forecast([...older, at(2, extra)], 30 * day), null);
+  }
+  assert.equal(lib.forecast([at(0), at(1, { serial: 2 }), at(2)], 30 * day), null, "not a disjoint set of matching serials");
+  const current = [at(2, { serial: 2 }), at(3, { serial: 2, engine: "walk" }), at(4, { serial: 2, engine: "mft" })];
+  assert.deepEqual(lib.forecast([...older, ...current], 60 * day), lib.forecast(current, 60 * day));
+  assert.ok(lib.forecast(current, 60 * day));
+  const v = volumeOf([["x", 1, 2, 3]], { snapshots: [0, 1, 2].map((i) => snap(`${i}-a`, { taken_at: i * 15 * day, free_bytes: (300 - i * 10) * GB })) });
+  assert.ok(lib.forecast(lib.recordsThrough(v, v.snapshots[2]), 30 * day), "snapshot-only history carries identity too");
+});
 
 test("growth, shrinkage, new and removed folders are told apart", () => {
   const volume = volumeOf(
@@ -387,7 +438,8 @@ test("with only another engine to compare with, it says why", () => {
   const [pair] = lib.withComparisons(lib.resolvePairs([volume]));
   assert.equal(pair.reason, "engine");
   assert.equal(pair.cmp, null);
-  assert.equal(lib.headline([pair]).title, "这次无法比较目录变化");
+  assert.equal(pair.space.usedDelta, 0);
+  assert.equal(lib.headline([pair]).title, "C: 比上次几乎没有变化");
   assert.match(lib.headline([pair]).detail, /扫描方式/);
 });
 
