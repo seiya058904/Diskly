@@ -19,6 +19,7 @@ const state = {
   /* null | { phase, seconds, volumes: [...] } */
   scan: null,
   outcome: null,
+  openingReport: false,
   /* A click on Cancel must show at once, before the scan has stopped. */
   cancelling: false,
 };
@@ -165,7 +166,13 @@ function leadText() {
   }
   const outcome = state.outcome;
   if (outcome) {
+    if (outcome.error && outcome.stored) return {
+      title: outcome.cancelled ? "已完成的磁盘已保存" : outcome.reportStage === "generate" ? "扫描已保存，报告未能生成" : "扫描完成，报告未能打开",
+      small: outcome.error,
+    };
+    if (outcome.error && outcome.reportStage) return { title: "报告暂不可用", small: outcome.error };
     if (outcome.error) return { title: "扫描没有完成", small: outcome.error };
+    if (outcome.reportOpened) return { title: "报告已打开", small: "报告已在浏览器中打开，扫描结果已保留。" };
     if (outcome.cancelled) return { title: "已取消", small: outcome.stored ? "已完成的磁盘已保存，旧的历史没有变化。" : "没有新的结果，旧的历史没有变化。" };
     const fallback = outcome.declined ? "没有获得管理员权限，这次用了普通扫描。" : "";
     return { title: "扫描完成", small: `${fallback}用时 ${seconds(outcome.seconds)}，报告已在浏览器中打开。` };
@@ -197,8 +204,8 @@ function renderHome() {
       type: "button",
       class: "primary",
       id: "scan-button",
-      text: state.outcome && !state.outcome.error ? "再次扫描" : "扫描",
-      disabled: !state.volumes.some((v) => !v.problem),
+      text: state.outcome && (state.outcome.stored || !state.outcome.error) ? "再次扫描" : "扫描",
+      disabled: state.openingReport || !state.volumes.some((v) => !v.problem),
       onclick: requestScan,
     });
   }
@@ -207,8 +214,9 @@ function renderHome() {
   if (state.scan) {
     nav.append(el("span", { class: "nav-note", text: "只读取，不改动任何文件" }));
   } else {
-    if (state.outcome && state.outcome.scanId && state.outcome.stored && !state.outcome.error) {
-      nav.append(el("button", { type: "button", class: "text-button accent", text: "打开报告", onclick: () => openReport(state.outcome.scanId) }));
+    if (state.outcome && state.outcome.scanId && state.outcome.stored) {
+      const label = state.openingReport ? "正在打开…" : state.outcome.error ? state.outcome.reportStage === "generate" ? "重新生成报告" : "重试打开报告" : "打开报告";
+      nav.append(el("button", { type: "button", class: "text-button accent", text: label, disabled: state.openingReport, onclick: () => openReport(state.outcome.scanId) }));
     }
     nav.append(
       el("button", { type: "button", class: "text-button", text: "历史", onclick: () => show("history") }),
@@ -275,7 +283,8 @@ function onScanEvent(event) {
       cancelled: event.cancelled,
       stored: event.stored > 0,
       declined: event.declined,
-      error: event.error,
+      error: event.report_error?.message || event.error,
+      reportStage: event.report_error?.stage,
     };
     state.lastRun = event.run || state.lastRun;
     refreshVolumes();
@@ -295,11 +304,19 @@ async function refreshVolumes() {
 }
 
 async function openReport(scanId) {
+  if (state.openingReport || state.scan) return;
+  state.openingReport = true;
+  if (state.screen === "home") renderHome();
   try {
     await invoke("open_report", { scanId });
+    if (state.outcome?.scanId === scanId) state.outcome = { ...state.outcome, error: null, reportStage: null, reportOpened: true };
   } catch (error) {
-    state.outcome = { error: String(error) };
-    renderHome();
+    const previous = state.outcome?.scanId === scanId ? state.outcome : {};
+    state.outcome = { ...previous, scanId, stored: error?.stage !== "missing", reportStage: error?.stage, error: error?.message || String(error) };
+    show("home");
+  } finally {
+    state.openingReport = false;
+    if (state.screen === "home") renderHome();
   }
 }
 
@@ -391,7 +408,7 @@ function footprintRows() {
     el("div", { class: "row usage" },
       el("div", { class: "usage-head" },
         el("b", { text: bytes(f.total) }),
-        el("span", { text: `上限 ${bytes(f.limit)}，用多久都不会超过` })),
+        el("span", { text: `日常占用目标 ${bytes(f.limit)} 以内` })),
       meter,
       el("div", { class: "usage-keys" }, ...parts.map(([name, size, color]) => {
         const dot = el("i");
@@ -431,7 +448,7 @@ function renderSettings() {
         el("span", { class: "row-main" },
           el("span", { class: "row-title", text: "程序位置" }),
           el("span", { class: "row-detail path", text: state.program })))),
-    el("p", { class: "section-note", text: "每次扫描后自动清理：完整快照只留最新一份，更早的最多再留 2 次且只存目录，报告最多留 3 份。长期记录一直保留，越久越稀疏，只占几百 KB。只清理 Diskly 自己的文件，不会碰你的文件。" }),
+    el("p", { class: "section-note", text: "每盘最多保留 3 次快照，各扫描方式的最新一份保留文件明细；报告最多留 3 份。空间紧张时优先保留两次目录快照，仍放不下时保留摘要。长期记录随时间变稀疏。超大卷或异常中断时可能暂时超过占用目标。只清理 Diskly 自己的文件，不会碰你的文件。" }),
     el("p", { class: "section-note", text: `Diskly ${state.version}。扫描内核来自 Diskghost，MIT 许可。不联网，不上传任何数据。` }));
 }
 

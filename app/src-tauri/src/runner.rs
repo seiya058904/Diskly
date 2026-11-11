@@ -20,6 +20,13 @@ const WAITING: u8 = 0;
 const SCANNING: u8 = 1;
 const DONE: u8 = 2;
 
+/// A saved scan can be retried without scanning again.
+#[derive(Clone, Serialize)]
+pub struct ReportFailure {
+    pub stage: &'static str,
+    pub message: String,
+}
+
 /// What the window hears while a scan runs.
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -36,6 +43,7 @@ pub enum ScanEvent {
         stored: usize,
         declined: bool,
         error: Option<String>,
+        report_error: Option<ReportFailure>,
         run: Option<RunRecord>,
     },
 }
@@ -433,6 +441,7 @@ pub fn run(
     let stored = run.volumes.iter().filter(|v| v.stored).count();
 
     let mut error = None;
+    let mut report_error = None;
     if stored > 0 {
         let connected = fixed_volumes();
         match write_report(&store, &mut run, &connected) {
@@ -440,11 +449,19 @@ pub fn run(
             Ok(_) if std::env::var_os("DISKLY_NO_BROWSER").is_some() => {}
             Ok(path) if !cancelled => {
                 if let Err(e) = open_in_browser(&path) {
-                    error = Some(format!("报告已保存，但无法打开浏览器：{e}"));
+                    report_error = Some(ReportFailure {
+                        stage: "open",
+                        message: format!("报告已保存，但无法打开浏览器：{e}"),
+                    });
                 }
             }
             Ok(_) => {}
-            Err(e) => error = Some(format!("无法生成报告：{e}")),
+            Err(e) => {
+                report_error = Some(ReportFailure {
+                    stage: "generate",
+                    message: format!("扫描结果已保存，但无法生成报告：{e}"),
+                })
+            }
         }
     } else if !cancelled {
         let why = run
@@ -463,6 +480,7 @@ pub fn run(
         stored,
         declined,
         error,
+        report_error,
         run: Some(run),
     });
 }

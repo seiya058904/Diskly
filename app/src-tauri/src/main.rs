@@ -17,7 +17,7 @@ use diskly_core::store::{
     clear_webview_folder, folder_size, Footprint, Settings, Store, WEBVIEW_LIMIT,
 };
 use diskly_core::volumes::{fixed_volumes, Volume};
-use runner::{Control, ScanEvent};
+use runner::{Control, ReportFailure, ScanEvent};
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::utils::config::WindowEffectsConfig;
@@ -113,6 +113,7 @@ fn start_scan(
                 stored: 0,
                 declined: false,
                 error: Some("扫描时发生内部错误，旧的历史没有变化。".to_string()),
+                report_error: None,
                 run: None,
             });
         }
@@ -132,15 +133,25 @@ fn list_runs(state: State<AppState>) -> Vec<RunView> {
 
 /// Open the report of a run, making it again if its file is gone.
 #[tauri::command(async)]
-fn open_report(scan_id: String, state: State<AppState>) -> Result<(), String> {
+fn open_report(scan_id: String, state: State<AppState>) -> Result<(), ReportFailure> {
     let store = &state.store;
     let mut run = store
         .list_runs::<RunRecord>()
         .into_iter()
         .find(|r| r.scan_id == scan_id)
-        .ok_or("找不到这次扫描的记录")?;
-    let path = prepare_report(store, &mut run, &fixed_volumes())?;
-    shell::open_in_browser(&path)
+        .ok_or_else(|| ReportFailure {
+            stage: "missing",
+            message: "找不到这次扫描的记录".into(),
+        })?;
+    let path =
+        prepare_report(store, &mut run, &fixed_volumes()).map_err(|message| ReportFailure {
+            stage: "generate",
+            message,
+        })?;
+    shell::open_in_browser(&path).map_err(|message| ReportFailure {
+        stage: "open",
+        message,
+    })
 }
 
 #[tauri::command]
