@@ -127,11 +127,11 @@ Diskly is designed to keep its **total disk footprint below 50 MB** during norma
 
 **[Get the latest Diskly release →](https://github.com/seiya058904/Diskly/releases/latest)**
 
-| v0.2.0 · Windows x64 | Download |
+| v0.2.1 · Windows x64 | Download |
 | :-- | :-- |
-| **Installer · ~2.3 MiB** | [Diskly-0.2.0-setup.exe](https://github.com/seiya058904/Diskly/releases/download/v0.2.0/Diskly-0.2.0-setup.exe) — installs for the current user, without installation-time elevation |
-| **Portable · ~8.7 MiB** | [Diskly-0.2.0-portable.exe](https://github.com/seiya058904/Diskly/releases/download/v0.2.0/Diskly-0.2.0-portable.exe) — run directly; needs Microsoft Edge WebView2 |
-| **Checksums** | [SHA256SUMS.txt](https://github.com/seiya058904/Diskly/releases/download/v0.2.0/SHA256SUMS.txt) — verify your download |
+| **Installer** | [Diskly-0.2.1-setup.exe](https://github.com/seiya058904/Diskly/releases/download/v0.2.1/Diskly-0.2.1-setup.exe) — installs for the current user, without installation-time elevation |
+| **Portable** | [Diskly-0.2.1-portable.exe](https://github.com/seiya058904/Diskly/releases/download/v0.2.1/Diskly-0.2.1-portable.exe) — run directly; needs Microsoft Edge WebView2 |
+| **Checksums** | [SHA256SUMS.txt](https://github.com/seiya058904/Diskly/releases/download/v0.2.1/SHA256SUMS.txt) — verify your download |
 
 1. **Open Diskly** and press **扫描**. The default fast scan asks Windows for administrator permission. If you decline, Diskly uses normal scanning and tells you.
 2. **Read your report** in the default browser. The first scan establishes a baseline; later scans show changes.
@@ -147,7 +147,7 @@ If a saved scan's report cannot be generated or opened, retry from the launcher 
 The binaries are **not code-signed**, so Windows SmartScreen may show a reputation warning. Download only from this repository's release page and check the published hash before running the file.
 
 ~~~powershell
-Get-FileHash .\Diskly-0.2.0-setup.exe -Algorithm SHA256
+Get-FileHash .\Diskly-0.2.1-setup.exe -Algorithm SHA256
 ~~~
 
 Installation itself is per-user. **Fast scanning** is a separate action: a short-lived, read-only helper requests administrator rights for direct NTFS access; the main window never runs elevated. You may cancel a scan at any time. Declining elevation falls back to normal scanning.
@@ -245,7 +245,7 @@ Run browser smoothness checks with `scripts/e2e/smooth.mjs`. The [benchmark repo
 
 **Diskly 是一款轻量、只读的 Windows 磁盘空间分析工具。** 点击「扫描」，即可在浏览器中查看离线可交互报告：磁盘容量、占用最大的文件和目录、文件类型分布、空间地图，以及与上次扫描相比的变化和长期趋势。
 
-默认使用 NTFS 高速扫描，需要单次管理员授权；拒绝授权后会自动回退到普通扫描。**不会删除或修改文件，不主动联网，也不会自动向 AI 上传数据。** v0.2.0 提供 [安装版和便携版](https://github.com/seiya058904/Diskly/releases/tag/v0.2.0)，界面为简体中文。测速结果来自特定测试机器，不能视为所有电脑的固定速度。
+默认使用 NTFS 高速扫描，需要单次管理员授权；拒绝授权后会自动回退到普通扫描。**不会删除或修改文件，不主动联网，也不会自动向 AI 上传数据。** v0.2.1 提供 [安装版和便携版](https://github.com/seiya058904/Diskly/releases/tag/v0.2.1)，界面为简体中文。测速结果来自特定测试机器，不能视为所有电脑的固定速度。
 
 </details>
 

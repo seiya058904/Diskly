@@ -291,7 +291,7 @@ function run(volumes, over) {
 }
 
 function page(volumes, runOver) {
-  return { format: 2, app_version: "0.2.0", generated_at: NOW, theme: "dark", footprint: footprint(), run: run(volumes, runOver), volumes };
+  return { format: 2, app_version: "0.2.1", generated_at: NOW, theme: "dark", footprint: footprint(), run: run(volumes, runOver), volumes };
 }
 
 const SCENARIOS = {
@@ -477,7 +477,7 @@ const SCENARIOS = {
     return page([c, d, e]);
   },
 
-  empty: () => ({ format: 2, app_version: "0.2.0", generated_at: NOW, theme: "dark", footprint: footprint({ snapshots: 0, reports: 0, records: 0, total: 13 * MB }), run: null, volumes: [] }),
+  empty: () => ({ format: 2, app_version: "0.2.1", generated_at: NOW, theme: "dark", footprint: footprint({ snapshots: 0, reports: 0, records: 0, total: 13 * MB }), run: null, volumes: [] }),
 
   /* As many folders as a report can hold, for checking speed and size. */
   big: () => {
