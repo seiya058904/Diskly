@@ -482,19 +482,33 @@ impl Store {
             if newest_of_engine || meta.folders_only {
                 continue;
             }
-            let whole = self.snapshot_path(meta);
-            let slim = self.load(meta)?.folders_only().map_err(|e| e.to_string())?;
-            let mut slimmed = meta.clone();
-            slimmed.folders_only = true;
-            let file = self.snapshot_path(&slimmed);
-            slim.save(&file).map_err(|e| e.to_string())?;
-            let bytes = fs::read(&file).map_err(|e| e.to_string())?;
-            slimmed.hash = blake3::hash(&bytes).to_hex().to_string();
-            slimmed.stored_bytes = bytes.len() as u64;
-            let marker = self.volume_dir(key).join(format!("{}.json", meta.scan_id));
-            write_json(&marker, &slimmed).map_err(|e| e.to_string())?;
-            self.remove_own_file(&whole).map_err(|e| e.to_string())?;
+            self.slim_scan(meta)?;
         }
+        Ok(())
+    }
+
+    /// Preserve the complete directory baseline when file details no longer fit.
+    /// The durable replacement and marker precede removal of the old snapshot.
+    fn slim_scan(&self, meta: &SnapshotMeta) -> Result<(), String> {
+        let whole = self.snapshot_path(meta);
+        let slim = self.load(meta)?.folders_only().map_err(|e| e.to_string())?;
+        let mut slimmed = meta.clone();
+        slimmed.folders_only = true;
+        let file = self.snapshot_path(&slimmed);
+        slim.save(&file).map_err(|e| e.to_string())?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())?;
+        let bytes = fs::read(&file).map_err(|e| e.to_string())?;
+        slimmed.hash = blake3::hash(&bytes).to_hex().to_string();
+        slimmed.stored_bytes = bytes.len() as u64;
+        let marker = self
+            .volume_dir(&meta.volume_key)
+            .join(format!("{}.json", meta.scan_id));
+        write_json(&marker, &slimmed).map_err(|e| e.to_string())?;
+        self.remove_own_file(&whole).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -732,10 +746,9 @@ impl Store {
 
     /// Bring the data within `budget`: first by the fixed limits, then by removing
     /// what matters least, oldest first. A report can be made again, so reports go
-    /// first. Then snapshots, down to the newest of each volume, which is what the
-    /// next scan is compared with. Only a disk so large that its newest snapshot
-    /// alone does not fit loses that too: it keeps its records and its reports, and
-    /// the report says what cannot be compared.
+    /// first. Prefer two directory baselines to a full snapshot that cannot fit.
+    /// Before a scan, keep its newest file baseline intact for the pending diff.
+    /// If even directory baselines cannot fit, retain summaries instead.
     pub fn enforce(&self, budget: u64) {
         self.trim(budget, false);
     }
@@ -778,8 +791,20 @@ impl Store {
                 let count = entries.len();
                 scans.extend(entries.into_iter().map(|m| (m, count)));
             }
-            scans.sort_by_key(|(m, _)| m.taken_at);
-            let older = scans.iter().find(|(_, count)| *count > 1);
+            scans.sort_by(|(a, _), (b, _)| (a.taken_at, &a.scan_id).cmp(&(b.taken_at, &b.scan_id)));
+            // Beyond two baselines, discard older detail before sacrificing files
+            // from the newest scan. With two left, slim first so comparison survives.
+            if !keep_newest && !scans.iter().any(|(_, count)| *count > 2) {
+                if let Some((meta, _)) = scans.iter().find(|(m, _)| !m.folders_only) {
+                    if self.slim_scan(meta).is_ok() {
+                        continue;
+                    }
+                }
+            }
+            let older = scans
+                .iter()
+                .find(|(_, count)| *count > 2)
+                .or_else(|| scans.iter().find(|(_, count)| *count > 1));
             let victim = match older {
                 Some((meta, _)) => Some(meta),
                 None if keep_newest => None,
@@ -885,7 +910,10 @@ impl Store {
             files: m.summary.files,
             dirs: m.summary.dirs,
             serial: m.identity.serial,
-            unread_top: Some(unread_among(&top, &m.summary.unread_dirs)),
+            // Unlocated read failures could be anywhere. Retain system totals,
+            // but do not let these partial folder totals become a long-term base.
+            unread_top: (m.summary.skipped_elsewhere() == 0)
+                .then(|| unread_among(&top, &m.summary.unread_dirs)),
             top,
         };
         let mut records = self.load_records(key);

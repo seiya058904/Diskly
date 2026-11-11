@@ -610,6 +610,110 @@ fn the_newest_scan_of_each_engine_keeps_its_files() {
     );
 }
 
+#[test]
+fn budget_pressure_preserves_two_directory_baselines_and_explains_missing_file_changes() {
+    let (tree, data) = (TestDir::new("budget-tree"), TestDir::new("budget-data"));
+    let mut seed = 0xace79436f5127531u64;
+    for i in 0..600 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        tree.write(&format!(r"files\{seed:016x}-{i}.bin"), 16);
+    }
+    let store = Store::open(&data.0).unwrap();
+    let v = volume(&tree.0, 'T', "g1", 1);
+    scan_and_commit(&store, "000000000001-a", 1, &v);
+    tree.write(r"files\grows.bin", 2000);
+    let newest = scan_and_commit(&store, "000000000002-b", 2, &v);
+    let slim_size = store
+        .load(&newest)
+        .unwrap()
+        .folders_only()
+        .unwrap()
+        .stored_size();
+    let before = diskly_core::store::folder_size(&data.0);
+    let budget = before - newest.stored_bytes + slim_size + 256;
+    assert!(budget < before);
+    store.enforce(budget);
+    assert!(diskly_core::store::folder_size(&data.0) <= budget);
+    let kept = history(&store, "v-g1");
+    assert_eq!(kept.len(), 2, "keep both ends of the directory comparison");
+    assert!(kept.iter().all(|(m, _)| m.folders_only));
+    let table = build_table(&kept, 100).unwrap();
+    let files = node(&table, "files");
+    assert_eq!(
+        table.sizes[1][files].unwrap() - table.sizes[0][files].unwrap(),
+        2000
+    );
+
+    tree.write(r"files\grows.bin", 3000);
+    let third = scan_and_commit(&store, "000000000003-c", 3, &v);
+    let changes: diskly_core::compare::FileChanges = store.load_file_changes(&third).unwrap();
+    assert_eq!(changes.base, newest.scan_id);
+    assert!(changes.unavailable.unwrap().contains("目录快照"));
+    assert!(changes.added.is_empty() && changes.removed.is_empty());
+    tree.write(r"files\grows.bin", 4000);
+    let fourth = scan_and_commit(&store, "000000000004-d", 4, &v);
+    let changes: diskly_core::compare::FileChanges = store.load_file_changes(&fourth).unwrap();
+    assert!(
+        changes.unavailable.is_none(),
+        "files work again once a full baseline fits"
+    );
+    assert_eq!(changes.changed_delta, 1000);
+}
+
+#[test]
+fn a_failed_slim_keeps_the_previous_marker_and_snapshot_readable() {
+    let (tree, data) = (TestDir::new("slim-tree"), TestDir::new("slim-data"));
+    tree.write(r"a\a.bin", 500);
+    let store = Store::open(&data.0).unwrap();
+    let v = volume(&tree.0, 'T', "g1", 1);
+    let (summary, snapshot) = scan_root(&v.root, false, &Progress::default());
+    let snapshot = snapshot.unwrap();
+    let original = store
+        .commit("000000000001-a", 1, &v, &summary, &snapshot)
+        .unwrap()
+        .unwrap();
+    store
+        .commit("000000000002-b", 2, &v, &summary, &snapshot)
+        .unwrap();
+    // A non-file at the replacement path makes the atomic replacement fail.
+    fs::create_dir(data.path(r"history\v-g1\000000000001-a.dirs.dgs")).unwrap();
+    assert!(store.slim_older_scans("v-g1").is_err());
+    let after = &store.list("v-g1").entries[0];
+    assert!(!after.folders_only);
+    assert_eq!(after.hash, original.hash);
+    assert_eq!(store.load(after).unwrap(), snapshot);
+}
+
+#[test]
+fn unlocated_read_failures_do_not_become_long_term_folder_baselines() {
+    let (tree, data) = (TestDir::new("partial-tree"), TestDir::new("partial-data"));
+    tree.write(r"a\a.bin", 500);
+    let store = Store::open(&data.0).unwrap();
+    let v = volume(&tree.0, 'T', "g1", 1);
+    let first = scan_and_commit(&store, "000000000001-a", 1, &v);
+    let (mut summary, snapshot) = scan_root(&v.root, false, &Progress::default());
+    summary.skipped += 1;
+    commit_run(
+        &store,
+        "000000000002-b",
+        2,
+        0.1,
+        false,
+        vec![VolumeResult {
+            volume: v,
+            summary,
+            snapshot,
+        }],
+        3,
+    );
+    let records = store.load_records("v-g1");
+    assert_eq!(records[1].free, first.free_bytes);
+    assert!(!records[1].knows_its_folders());
+    assert!(long_term_base(&records).is_none());
+}
+
 /// Files of a store that are not part of a kept scan or report are never expected.
 fn store_with_scans(data: &TestDir, tree: &TestDir, scans: u64) -> (Store, Volume) {
     let store = Store::open(&data.0).unwrap();

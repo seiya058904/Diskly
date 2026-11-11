@@ -305,8 +305,15 @@ fn changes_against_previous(
         .entries
         .iter()
         .rev()
-        .filter(|m| m.scan_id != meta.scan_id && !m.folders_only)
+        .filter(|m| m.scan_id != meta.scan_id)
         .find(|m| compare::pair_status(m, meta) == PairStatus::Comparable)?;
+    if previous.folders_only {
+        return Some(FileChanges {
+            base: previous.scan_id.clone(),
+            unavailable: Some("为控制占用，起点只保留了目录快照，文件变化明细不可用".into()),
+            ..FileChanges::default()
+        });
+    }
     let old = store.load(previous).ok()?;
     Some(compare::file_changes(previous, &old, meta, snapshot))
 }
