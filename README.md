@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/seiya058904/Diskly/releases/latest">
-    <img src="docs/images/readme-cover.svg" width="100%" alt="Illustrated Diskly cover: Know your space — disk usage rings, a storage treemap and a dark, glass-like report preview." />
+    <img src="docs/images/readme-cover.svg" width="100%" alt="Diskly — A storage treemap pulled into three-dimensional blocks." />
   </a>
 </p>
 
