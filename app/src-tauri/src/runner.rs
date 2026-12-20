@@ -299,6 +299,8 @@ fn scan_fast(
         );
         return (results, false);
     }
+    // The separate helper writes snapshots into the store during the scan.
+    store.make_room();
     let letters: String = tracks.iter().map(|t| t.volume.letter).collect();
     store.clear_stale_helper_files(Duration::from_secs(3600));
     let dir = store.helper_dir();
@@ -366,7 +368,6 @@ pub fn run(
     let clock = Clock::new();
     let started_at = now_unix();
     let scan_id = new_scan_id();
-    store.make_room();
     let volumes = fixed_volumes();
     let (scannable, blocked): (Vec<Volume>, Vec<Volume>) =
         volumes.into_iter().partition(|v| v.problem.is_none());
@@ -427,6 +428,17 @@ pub fn run(
         });
     }
 
+    // In-process scans hold results in memory. Reserving space at startup can
+    // evict reports and directory history even when every scan is cancelled.
+    if (mode != "fast" || is_elevated())
+        && scanned.iter().any(|r| {
+            r.summary.status == ScanStatus::Complete
+                && r.snapshot.is_some()
+                && r.volume.identity.key().is_some()
+        })
+    {
+        store.make_room();
+    }
     let seconds = clock.seconds();
     let cancelled = control.cancel.load(Ordering::Relaxed);
     let mut run = commit_run(
@@ -463,7 +475,11 @@ pub fn run(
                 })
             }
         }
-    } else if !cancelled {
+    } else {
+        // The run record still counts towards retention, even on cancellation.
+        store.enforce(store.data_budget());
+    }
+    if stored == 0 && !cancelled {
         let why = run
             .volumes
             .iter()
@@ -659,6 +675,17 @@ mod tests {
         std::env::set_var("DISKLY_NO_BROWSER", "1");
         let data = TempDir::new();
         let store = Store::open(&data.0).unwrap();
+        // Both reports fit. Reserving another copy of the latest would evict one.
+        let older = store.write_report("previous").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let recent = store
+            .write_report(&"x".repeat(store.data_budget() as usize / 2 + 1))
+            .unwrap();
         let control = Arc::new(Control::default());
         control.running.store(true, Ordering::Relaxed);
         control.request_cancel();
@@ -686,6 +713,7 @@ mod tests {
         let event = finished.lock().unwrap().take().expect("a final event");
         assert_eq!(event["cancelled"], true);
         assert_eq!(event["stored"], 0);
+        assert!(older.exists() && recent.exists(), "cancel evicted a report");
         assert!(event["error"].is_null(), "{event}");
         for volume in event["run"]["volumes"].as_array().unwrap() {
             assert_eq!(volume["files"], 0, "{volume}");
