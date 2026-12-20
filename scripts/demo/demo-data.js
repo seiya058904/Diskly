@@ -189,7 +189,7 @@ const D_INSIGHTS = insightsOf(
     file("Photos\\2025\\wedding-video-final.mov", 8.8 * GB, "video"),
     file("Projects\\engine\\target\\release\\deps\\libengine.rlib", 1.2 * GB, "code"),
     file("Photos\\2025\\raw\\IMG_2231.CR3", 72 * MB, "image"),
-    file("Music\\collection.zip", 3.4 * GB, "archive"),
+    file("Music\\Alex-collection.zip", 3.4 * GB, "archive"),
   ],
   [
     { kind: "other", size: 88 * GB, count: 12000 },

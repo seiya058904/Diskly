@@ -515,6 +515,36 @@ try {
     /* Windows keeps text on the clipboard with CRLF line ends. */
     assert.equal(pasted.replaceAll("\r\n", "\n"), await text("#ai-preview"), "the clipboard holds what was previewed");
     assert.ok(!pasted.includes("Alex"), "the names stay hidden on the clipboard too");
+    await page.click("#redact-personal");
+    assert.equal(await text("#ai-copy"), "复制", "the new preview has not been copied");
+  });
+
+  await check("filtering to D keeps accounts from C private without including C in the summary", async () => {
+    await openClean("normal");
+    await page.click('.segments[aria-label="选择磁盘"] button:nth-child(3)');
+    await page.click("#open-ai");
+    const shown = await text("#ai-preview");
+    assert.ok(shown.includes("D:\\Music\\<用户>-collection.zip"));
+    assert.doesNotMatch(shown, /Alex|【C: 盘】/);
+    await page.click("#redact-accounts");
+    assert.ok((await text("#ai-preview")).includes("Alex-collection.zip"));
+    await page.click("#redact-accounts");
+    assert.equal(await text("#ai-preview"), shown);
+  });
+
+  await check("a late clipboard refusal cannot copy an outdated unredacted preview", async () => {
+    await openClean("normal");
+    await page.click("#open-ai");
+    await page.click("#redact-accounts");
+    await page.eval(`{
+      navigator.clipboard.writeText = () => new Promise((_, reject) => { window.refuse = reject; });
+      document.execCommand = () => { window.fallback = true; return true; };
+    }`);
+    await page.click("#ai-copy");
+    await page.click("#redact-accounts");
+    await page.eval("window.refuse()");
+    assert.equal(await page.eval("!!window.fallback"), false);
+    assert.equal(await text("#ai-copy"), "复制");
   });
 
   await check("the keyboard works: Tab reaches controls, focus shows, Escape closes", async () => {

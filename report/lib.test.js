@@ -712,6 +712,17 @@ test("account names are found under C:\\Users and hidden everywhere", () => {
   assert.equal(redact("C:\\Users\\zhangsan\\OneDrive - 某某公司\\a"), "C:\\Users\\<用户>\\OneDrive - <组织>\\a");
 });
 
+test("file paths still hide profile names missing from the bounded folder table", () => {
+  const volume = volumeOf([["Data", 1, 1]], { snapshots: two() });
+  volume.insights = { b: { files: [{ path: "USERS\\Lee\\Downloads\\a.zip" }] } };
+  volume.file_changes = { b: { removed: [{ path: "Users\\王\\a" }] } };
+  const redact = lib.makeRedactor(lib.accountNames([volume]));
+  assert.equal(redact("C:\\USERS\\Lee\\Downloads\\a.zip"), "C:\\USERS\\<用户>\\Downloads\\a.zip");
+  assert.equal(redact("D:\\Users\\王\\a"), "D:\\Users\\<用户>\\a");
+  assert.equal(redact("C:\\Users\\Public\\a"), "C:\\Users\\Public\\a");
+  assert.equal(redact("D:\\project\\users\\config"), "D:\\project\\users\\config");
+});
+
 test("a short account name does not eat into other words", () => {
   const redact = lib.makeRedactor(["me"], { accounts: true });
   assert.equal(redact("C:\\Users\\me\\Documents"), "C:\\Users\\<用户>\\Documents");

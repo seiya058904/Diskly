@@ -733,6 +733,19 @@ const DisklyLib = (() => {
   function accountNames(volumes) {
     const names = new Set();
     for (const volume of volumes) {
+      /* A retained file can outlive its profile directory in the bounded table. */
+      const fromFiles = (files) => {
+        for (const file of files || []) {
+          const name = /^Users\\([^\\]+)\\/i.exec(file.path)?.[1];
+          if (name && !NOT_A_USER.has(name.toLowerCase())) names.add(name);
+        }
+      };
+      for (const info of Object.values(volume.insights || {})) fromFiles(info.files);
+      for (const changes of Object.values(volume.file_changes || {})) {
+        fromFiles(changes.added);
+        fromFiles(changes.removed);
+        fromFiles(changes.changed);
+      }
       const table = volume.table;
       const users = table.names.findIndex((name, i) => i > 0 && table.parents[i] === 0 && name.toLowerCase() === "users");
       if (users < 0) continue;
@@ -807,8 +820,8 @@ const DisklyLib = (() => {
 
   function buildPrompt(pairs, options) {
     const { accounts = true, personal = false } = options || {};
-    const volumes = pairs.map((p) => p.volume);
-    const redact = makeRedactor(accountNames(volumes), { accounts, personal });
+    const names = options?.names ?? accountNames(pairs.map((p) => p.volume));
+    const redact = makeRedactor(names, { accounts, personal });
     const out = [];
     out.push("你是一位熟悉 Windows 的磁盘空间分析助手。下面是 Diskly（只读的磁盘变化观察工具）生成的扫描摘要，请帮我分析。");
     out.push("");

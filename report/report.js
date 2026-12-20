@@ -169,12 +169,13 @@
     toastTimer = setTimeout(() => toastBox.classList.remove("on"), 1700);
   }
 
-  async function copyText(text) {
+  async function copyText(text, stillCurrent = () => true) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
     } catch {
       /* A browser may refuse this on a local file; the older way still works. */
+      if (!stillCurrent()) return false;
     }
     const area = el("textarea", { readonly: true, "aria-hidden": "true" });
     area.value = text;
@@ -1646,16 +1647,24 @@
 
   function renderAiDialog() {
     const pairs = currentPairs();
+    /* A backup on another disk can still contain a local account name. */
+    const names = L.accountNames(data.volumes);
+    const summary = () => L.buildPrompt(pairs, { names, accounts: ui.redactAccounts, personal: ui.redactPersonal });
+    let resetTimer;
+    let revision = 0;
     const preview = el("pre", {
       class: "prompt-preview", id: "ai-preview", tabindex: "0", "aria-label": "将要复制的内容",
-      text: L.buildPrompt(pairs, { accounts: ui.redactAccounts, personal: ui.redactPersonal }),
+      text: summary(),
     });
     const option = (id, label, get, set) => {
       const input = el("input", {
         type: "checkbox", id,
         onchange: (event) => {
           set(event.target.checked);
-          preview.textContent = L.buildPrompt(pairs, { accounts: ui.redactAccounts, personal: ui.redactPersonal });
+          preview.textContent = summary();
+          revision += 1;
+          clearTimeout(resetTimer);
+          copy.textContent = "复制";
         },
       });
       input.checked = get();
@@ -1667,9 +1676,13 @@
       id: "ai-copy",
       text: "复制",
       onclick: async () => {
-        const ok = await copyText(preview.textContent);
+        clearTimeout(resetTimer);
+        const request = ++revision;
+        const current = () => request === revision && copy.isConnected && dialog.open && !dialog.classList.contains("closing");
+        const ok = await copyText(preview.textContent, current);
+        if (!current()) return;
         copy.textContent = ok ? "已复制" : "无法复制，请手动选择文字";
-        if (ok) setTimeout(() => { copy.textContent = "复制"; }, 2000);
+        if (ok) resetTimer = setTimeout(() => { copy.textContent = "复制"; }, 2000);
       },
     });
     dialog.replaceChildren(
