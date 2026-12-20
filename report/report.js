@@ -241,12 +241,7 @@
   /* A disk keeps its color whatever is filtered. */
   const diskColor = (volume) => seriesColor(data.volumes.indexOf(volume));
 
-  const kidsCache = new WeakMap();
-
-  function kidsOf(table) {
-    if (!kidsCache.has(table)) kidsCache.set(table, L.childrenOf(table));
-    return kidsCache.get(table);
-  }
+  const kidsOf = L.childrenOf;
 
   const unreadCache = new WeakMap();
   function unreadOf(table, b) {

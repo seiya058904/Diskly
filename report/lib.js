@@ -118,12 +118,17 @@ const DisklyLib = (() => {
 
   const STATE = { SAME: 0, GREW: 1, SHRANK: 2, ADDED: 3, REMOVED: 4, UNKNOWN: 5, ABSENT: 6 };
 
+  /* All scans of one immutable report table share the same directory tree.
+     Callers must filter or copy a child list before sorting it. */
+  const childIndexes = new WeakMap();
   function childrenOf(table) {
+    if (childIndexes.has(table)) return childIndexes.get(table);
     const children = table.names.map(() => []);
     for (let i = 1; i < table.parents.length; i += 1) {
       const parent = table.parents[i];
       if (parent >= 0) children[parent].push(i);
     }
+    childIndexes.set(table, children);
     return children;
   }
 

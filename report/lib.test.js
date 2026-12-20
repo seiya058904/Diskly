@@ -801,6 +801,17 @@ function promptVolume() {
   return lib.withComparisons(lib.resolvePairs([volume]));
 }
 
+test("comparisons share only the directory index of the same report table", () => {
+  const make = () => volumeOf([["Data", 1, 2]], { snapshots: two() });
+  const volume = make();
+  const first = lib.compare(volume, 0, 1);
+  const second = lib.compare(volume, 1, 0);
+  assert.equal(first.children, second.children);
+  assert.notEqual(first.delta, second.delta);
+  assert.notEqual(first.children, lib.childrenOf(make().table));
+  assert.deepEqual(first.children, [[1], []]);
+});
+
 test("the prompt holds the question, the numbers and the unknowns", () => {
   const text = lib.buildPrompt(promptVolume());
   for (const needed of ["【请回答】", "【C: 盘】", "系统已用空间变化 +10.0 GB", "变大最多的目录", "释放最多的目录", "未能读取的目录共 1 个", "a.zip", "−1.0 GB"]) {
