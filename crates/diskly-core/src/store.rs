@@ -587,7 +587,7 @@ impl Store {
             return;
         }
         let dir = self.helper_dir();
-        for what in ["alive", "cancel", "collected"] {
+        for what in ["alive", "cancel", "room", "collected"] {
             let path = dir.join(format!("{token}-{what}.json"));
             if path.exists() {
                 let _ = self.remove_own_file(&path);
@@ -726,10 +726,8 @@ impl Store {
         TOTAL_LIMIT.saturating_sub(others).max(MIN_BUDGET)
     }
 
-    /// Before a scan: leave room for about what the last one took, so that the data
-    /// stays under its budget while the new scan is written. The newest scan of each
-    /// volume stays, since the next one is compared with it.
-    pub fn make_room(&self) {
+    /// Leave room for about what the last scan took.
+    fn budget_before_write(&self) -> u64 {
         let budget = self.data_budget();
         let mut expected = self
             .report_files()
@@ -741,7 +739,18 @@ impl Store {
                 expected += newest.stored_bytes;
             }
         }
-        self.trim(budget.saturating_sub(expected), true);
+        budget.saturating_sub(expected)
+    }
+
+    /// The helper can write immediately if no history needs to be evicted.
+    pub fn has_room_for_scan(&self) -> bool {
+        folder_size(&self.root) <= self.budget_before_write()
+    }
+
+    /// Reserve space before writing the first snapshot. Keep the newest scan of
+    /// each volume since the next one is compared with it.
+    pub fn make_room(&self) {
+        self.trim(self.budget_before_write(), true);
     }
 
     /// Bring the data within `budget`: first by the fixed limits, then by removing

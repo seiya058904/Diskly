@@ -1,7 +1,8 @@
 //! One click on Scan: from choosing how to scan to the opened report.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use diskghost_core::{Progress, Snapshot};
@@ -228,8 +229,11 @@ fn scan_with_helper(
     helper: &Helper,
     tracks: &[Arc<Track>],
     control: &Control,
+    has_room: bool,
+    make_room: impl Fn(),
 ) -> Vec<Option<ScanResult>> {
     helper.keep_alive();
+    let mut allowed = has_room && helper.allow_writes();
     let mut last_alive = Instant::now();
     let mut cancel_sent = false;
     loop {
@@ -250,6 +254,10 @@ fn scan_with_helper(
         if helper.finished() || helper.gone() {
             break;
         }
+        if !allowed && helper.needs_room() {
+            make_room();
+            allowed = helper.allow_writes();
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
     tracks
@@ -265,13 +273,14 @@ fn scan_with_helper(
 fn scan_fast(
     store: &Store,
     tracks: &[Arc<Track>],
-    control: &Arc<Control>,
-    owner: HWND,
+    control: &Control,
+    start_helper: Option<impl FnOnce(PathBuf, &str) -> Result<Helper, StartError>>,
+    make_room: impl Fn(),
     phase: &Mutex<&'static str>,
     clock: &Clock,
 ) -> (Vec<ScanResult>, bool) {
-    // Nobody wants this scan any more, so nobody should be asked for rights for it.
-    if control.cancel.load(Ordering::Relaxed) {
+    // Do not ask for rights if there is nothing left to scan.
+    if tracks.is_empty() || control.cancel.load(Ordering::Relaxed) {
         let results = tracks
             .iter()
             .map(|t| {
@@ -281,7 +290,7 @@ fn scan_fast(
             .collect();
         return (results, false);
     }
-    if is_elevated() {
+    let Some(start_helper) = start_helper else {
         // Already administrator: no prompt, no helper.
         let results = run_per_disk(
             tracks.to_vec(),
@@ -298,13 +307,10 @@ fn scan_fast(
             },
         );
         return (results, false);
-    }
-    // The separate helper writes snapshots into the store during the scan.
-    store.make_room();
+    };
     let letters: String = tracks.iter().map(|t| t.volume.letter).collect();
     store.clear_stale_helper_files(Duration::from_secs(3600));
-    let dir = store.helper_dir();
-    let started = Helper::start(dir, &letters, owner);
+    let started = start_helper(store.helper_dir(), &letters);
     clock.restart();
     match started {
         Err(StartError::Declined) => {
@@ -318,7 +324,13 @@ fn scan_fast(
         }
         Ok(helper) => {
             set_phase(phase, "scanning");
-            let results = scan_with_helper(&helper, tracks, control);
+            let results = scan_with_helper(
+                &helper,
+                tracks,
+                control,
+                store.has_room_for_scan(),
+                make_room,
+            );
             helper.finish();
             store.clear_helper_files(helper.token());
             // Whatever the helper left undone is walked, unless the user stopped it.
@@ -365,10 +377,23 @@ pub fn run(
     events: Channel<ScanEvent>,
     owner: HWND,
 ) {
+    let start = |dir, letters: &str| Helper::start(dir, letters, owner);
+    let helper = (mode == "fast" && !is_elevated()).then_some(start);
+    run_with(store, &mode, control, events, fixed_volumes, helper);
+}
+
+fn run_with(
+    store: Store,
+    mode: &str,
+    control: Arc<Control>,
+    events: Channel<ScanEvent>,
+    list_volumes: impl Fn() -> Vec<Volume>,
+    start_helper: Option<impl FnOnce(PathBuf, &str) -> Result<Helper, StartError>>,
+) {
     let clock = Clock::new();
     let started_at = now_unix();
     let scan_id = new_scan_id();
-    let volumes = fixed_volumes();
+    let volumes = list_volumes();
     let (scannable, blocked): (Vec<Volume>, Vec<Volume>) =
         volumes.into_iter().partition(|v| v.problem.is_none());
     let tracks: Vec<Arc<Track>> = scannable
@@ -383,6 +408,10 @@ pub fn run(
         "scanning"
     });
     let done = AtomicBool::new(false);
+    // The helper may need room for its temporary copy before we collect it.
+    // A failed start or an empty result leaves the reservation to the walk.
+    let reserved = Once::new();
+    let make_room = || reserved.call_once(|| store.make_room());
     let (results, declined) = std::thread::scope(|scope| {
         scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
@@ -396,7 +425,15 @@ pub fn run(
             }
         });
         let outcome = if mode == "fast" {
-            scan_fast(&store, &tracks, &control, owner, &phase, &clock)
+            scan_fast(
+                &store,
+                &tracks,
+                &control,
+                start_helper,
+                make_room,
+                &phase,
+                &clock,
+            )
         } else {
             (walk_all(&tracks, None), false)
         };
@@ -428,16 +465,12 @@ pub fn run(
         });
     }
 
-    // In-process scans hold results in memory. Reserving space at startup can
-    // evict reports and directory history even when every scan is cancelled.
-    if (mode != "fast" || is_elevated())
-        && scanned.iter().any(|r| {
-            r.summary.status == ScanStatus::Complete
-                && r.snapshot.is_some()
-                && r.volume.identity.key().is_some()
-        })
-    {
-        store.make_room();
+    if scanned.iter().any(|r| {
+        r.summary.status == ScanStatus::Complete
+            && r.snapshot.is_some()
+            && r.volume.identity.key().is_some()
+    }) {
+        make_room();
     }
     let seconds = clock.seconds();
     let cancelled = control.cancel.load(Ordering::Relaxed);
@@ -455,7 +488,7 @@ pub fn run(
     let mut error = None;
     let mut report_error = None;
     if stored > 0 {
-        let connected = fixed_volumes();
+        let connected = list_volumes();
         match write_report(&store, &mut run, &connected) {
             // Tests set this so a run of them does not fill the browser with tabs.
             Ok(_) if std::env::var_os("DISKLY_NO_BROWSER").is_some() => {}
@@ -504,7 +537,6 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::atomic::AtomicU32;
     use std::sync::Barrier;
 
@@ -660,7 +692,8 @@ mod tests {
             &store,
             &tracks,
             &control,
-            std::ptr::null_mut(),
+            Some(|_: PathBuf, _: &str| panic!("a cancelled scan must not prompt")),
+            || panic!("no reservation without a snapshot"),
             &phase,
             &Clock::new(),
         );
@@ -669,13 +702,18 @@ mod tests {
         assert_eq!(tracks[0].view().state, "done");
     }
 
-    /// The whole of `run` on this machine's disks: it may only end this quickly and
-    /// with nothing stored because the walk stops at once.
-    fn run_cancelled_from_the_start(mode: &str) {
-        std::env::set_var("DISKLY_NO_BROWSER", "1");
-        let data = TempDir::new();
+    // Two reports and two baselines fit. Reserving another copy of the latest
+    // report would evict both the older report and the first baseline.
+    fn near_budget(dir: &TempDir, data: &TempDir) -> (Store, Volume) {
         let store = Store::open(&data.0).unwrap();
-        // Both reports fit. Reserving another copy of the latest would evict one.
+        let volume = track_of(dir).volume.clone();
+        let (summary, snapshot) = scan_root(&volume.root, false, &Progress::default());
+        for (id, at) in [("old", 1), ("recent", 2)] {
+            store
+                .commit(id, at, &volume, &summary, snapshot.as_ref().unwrap())
+                .unwrap()
+                .unwrap();
+        }
         let older = store.write_report("previous").unwrap();
         std::fs::File::options()
             .write(true)
@@ -683,12 +721,36 @@ mod tests {
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH)
             .unwrap();
-        let recent = store
-            .write_report(&"x".repeat(store.data_budget() as usize / 2 + 1))
+        let recent = store.write_report("recent").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(recent)
+            .unwrap()
+            .set_len(store.data_budget() - 1024 * 1024)
             .unwrap();
-        let control = Arc::new(Control::default());
+        assert!(!store.has_room_for_scan());
+        assert_history_intact(&store);
+        (store, volume)
+    }
+
+    fn assert_history_intact(store: &Store) {
+        let kept = store.footprint();
+        assert_eq!((kept.reports_kept, kept.scans_kept), (2, 2));
+        for meta in store.list("v-g").entries {
+            assert_eq!(store.load(&meta).unwrap().total_files, FILES);
+        }
+        assert!(diskly_core::store::folder_size(store.root()) <= store.data_budget());
+    }
+
+    fn run_test(
+        store: &Store,
+        mode: &str,
+        volume: Volume,
+        control: &Arc<Control>,
+        start: impl FnOnce(PathBuf, &str) -> Result<Helper, StartError>,
+    ) -> serde_json::Value {
+        std::env::set_var("DISKLY_NO_BROWSER", "1");
         control.running.store(true, Ordering::Relaxed);
-        control.request_cancel();
         let finished = Arc::new(Mutex::new(None::<serde_json::Value>));
         let events = {
             let finished = finished.clone();
@@ -702,18 +764,30 @@ mod tests {
                 Ok(())
             })
         };
-        run(
-            store,
-            mode.to_string(),
+        run_with(
+            store.clone(),
+            mode,
             control.clone(),
             events,
-            std::ptr::null_mut(),
+            || vec![volume.clone()],
+            Some(start),
         );
         assert!(!control.running.load(Ordering::Relaxed));
-        let event = finished.lock().unwrap().take().expect("a final event");
+        let mut last = finished.lock().unwrap();
+        last.take().expect("a final event")
+    }
+
+    fn run_cancelled_from_the_start(mode: &str) {
+        let (dir, data) = (TempDir::with_files(), TempDir::new());
+        let (store, volume) = near_budget(&dir, &data);
+        let control = Arc::new(Control::default());
+        control.request_cancel();
+        let event = run_test(&store, mode, volume, &control, |_, _| {
+            panic!("a cancelled scan must not prompt")
+        });
         assert_eq!(event["cancelled"], true);
         assert_eq!(event["stored"], 0);
-        assert!(older.exists() && recent.exists(), "cancel evicted a report");
+        assert_history_intact(&store);
         assert!(event["error"].is_null(), "{event}");
         for volume in event["run"]["volumes"].as_array().unwrap() {
             assert_eq!(volume["files"], 0, "{volume}");
@@ -728,5 +802,174 @@ mod tests {
     #[test]
     fn a_fast_run_cancelled_from_the_start_reads_no_disk() {
         run_cancelled_from_the_start("fast");
+    }
+
+    #[test]
+    fn no_scannable_volume_needs_no_prompt_or_reservation() {
+        let (dir, data) = (TempDir::with_files(), TempDir::new());
+        let (store, mut volume) = near_budget(&dir, &data);
+        volume.problem = Some("locked".into());
+        let event = run_test(&store, "fast", volume, &Arc::default(), |_, _| {
+            panic!("no volume to scan")
+        });
+        assert_eq!(event["error"], "locked");
+        assert_history_intact(&store);
+    }
+
+    #[test]
+    fn failed_helper_and_failed_walk_keep_history() {
+        let (dir, data) = (TempDir::with_files(), TempDir::new());
+        let (store, mut volume) = near_budget(&dir, &data);
+        volume.root.push("missing");
+        let event = run_test(&store, "fast", volume, &Arc::default(), |_, letters| {
+            assert_eq!(letters, "T");
+            Err(StartError::Failed("injected".into()))
+        });
+        assert_eq!(event["run"]["volumes"][0]["mft_fallback"], "injected");
+        assert_eq!(event["stored"], 0);
+        assert!(event["error"].is_string());
+        assert_history_intact(&store);
+    }
+
+    #[test]
+    fn declined_helper_and_cancelled_walk_keep_history() {
+        let (dir, data) = (TempDir::with_files(), TempDir::new());
+        let (store, volume) = near_budget(&dir, &data);
+        let control = Arc::new(Control::default());
+        let event = run_test(&store, "fast", volume.clone(), &control, |_, _| {
+            control.request_cancel();
+            Err(StartError::Declined)
+        });
+        assert_eq!(event["declined"], true);
+        assert_eq!(event["cancelled"], true);
+        assert_eq!(event["stored"], 0);
+        assert_history_intact(&store);
+
+        control.cancel.store(false, Ordering::Relaxed);
+        let retry = run_test(&store, "normal", volume, &control, |_, _| {
+            panic!("a normal retry must not prompt")
+        });
+        assert_saved(&store, &retry);
+    }
+
+    #[test]
+    fn cancelling_a_running_helper_without_results_keeps_history() {
+        let (dir, data) = (TempDir::with_files(), TempDir::new());
+        let (store, volume) = near_budget(&dir, &data);
+        let control = Arc::new(Control::default());
+        let event = std::thread::scope(|scope| {
+            run_test(&store, "fast", volume.clone(), &control, |dir, _| {
+                let helper = Helper::simulated(dir);
+                scope.spawn(helper.simulate_scan(volume, |root, progress| {
+                    control.request_cancel();
+                    let started = Instant::now();
+                    while !progress.cancelled() && started.elapsed() < Duration::from_secs(5) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    scan_root(root, false, progress)
+                }));
+                Ok(helper)
+            })
+        });
+        assert_eq!(event["cancelled"], true);
+        assert_eq!(event["stored"], 0);
+        assert_eq!(event["run"]["volumes"][0]["status"], "cancelled");
+        assert_history_intact(&store);
+    }
+
+    #[test]
+    fn a_completed_walk_without_an_identity_keeps_history() {
+        let (dir, data) = (TempDir::with_files(), TempDir::new());
+        let (store, mut volume) = near_budget(&dir, &data);
+        volume.identity.guid = None;
+        volume.identity.serial = None;
+        let event = run_test(&store, "fast", volume, &Arc::default(), |_, _| {
+            Err(StartError::Declined)
+        });
+        assert_eq!(event["run"]["volumes"][0]["status"], "complete");
+        assert_eq!(event["stored"], 0);
+        assert_history_intact(&store);
+    }
+
+    fn assert_saved(store: &Store, event: &serde_json::Value) {
+        assert_eq!(event["stored"], 1, "{event}");
+        assert!(event["report_error"].is_null());
+        assert_eq!(event["run"]["volumes"][0]["files"], FILES);
+        let mut run = store
+            .list_runs::<RunRecord>()
+            .into_iter()
+            .find(|r| r.scan_id == event["scan_id"])
+            .unwrap();
+        let saved = store
+            .report_path(run.report_file.as_ref().unwrap())
+            .unwrap();
+        let page = diskly_core::session::prepare_report(store, &mut run, &[]).unwrap();
+        assert_eq!(page, saved);
+        let html = std::fs::read_to_string(page).unwrap();
+        assert_eq!(
+            diskly_core::report::saved_data(&html).unwrap()["run"]["scan_id"],
+            run.scan_id
+        );
+        assert!(diskly_core::store::folder_size(store.root()) <= store.data_budget());
+        let history = store.list("v-g").entries;
+        assert_eq!(history.len(), 2, "reserved before saving");
+        assert_eq!(history[0].scan_id, "recent");
+        assert_eq!(history[1].scan_id, run.scan_id);
+    }
+
+    #[test]
+    fn a_successful_fallback_still_reserves_space_and_saves_the_report() {
+        let (dir, data) = (TempDir::with_files(), TempDir::new());
+        let (store, volume) = near_budget(&dir, &data);
+        let event = run_test(&store, "fast", volume, &Arc::default(), |_, _| {
+            assert_history_intact(&store);
+            Err(StartError::Declined)
+        });
+        assert_eq!(event["declined"], true);
+        assert_saved(&store, &event);
+    }
+
+    #[test]
+    fn the_helper_reserves_space_only_when_a_snapshot_is_ready() {
+        let (dir, data) = (TempDir::with_files(), TempDir::new());
+        let (store, volume) = near_budget(&dir, &data);
+        let event = std::thread::scope(|scope| {
+            run_test(&store, "fast", volume.clone(), &Arc::default(), |dir, _| {
+                let helper = Helper::simulated(dir);
+                scope.spawn(helper.simulate_scan(volume, |root, progress| {
+                    assert_history_intact(&store);
+                    scan_root(root, false, progress)
+                }));
+                Ok(helper)
+            })
+        });
+        assert!(event["run"]["volumes"][0]["mft_fallback"].is_null());
+        assert!(std::fs::read_dir(store.helper_dir())
+            .unwrap()
+            .all(|e| e.unwrap().path().is_dir()));
+        assert_saved(&store, &event);
+    }
+
+    #[test]
+    fn helper_writes_no_snapshot_until_the_app_has_made_room() {
+        let (dir, data) = (TempDir::with_files(), TempDir::new());
+        let (store, volume) = near_budget(&dir, &data);
+        let helper = Helper::simulated(store.helper_dir());
+        std::thread::scope(|scope| {
+            scope.spawn(
+                helper.simulate_scan(volume, |root, progress| scan_root(root, false, progress)),
+            );
+            let started = Instant::now();
+            while !helper.needs_room() && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let staged = store.helper_dir().join(helper.token()).join("T.dgs");
+            assert!(helper.needs_room() && !staged.exists());
+            assert_history_intact(&store);
+            store.make_room();
+            assert!(helper.allow_writes());
+        });
+        assert!(helper.result('T').unwrap().1.is_some());
+        assert!(diskly_core::store::folder_size(store.root()) <= store.data_budget());
     }
 }

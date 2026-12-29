@@ -25,6 +25,7 @@
 //! |----------------------|-------------------------------------------------|
 //! | `<t>-alive.json`     | touched every few seconds; stale = stop         |
 //! | `<t>-cancel.json`    | exists = stop                                   |
+//! | `<t>-room.json`      | exists = snapshots can be written               |
 //! | `<t>-collected.json` | exists = results were read, clean up            |
 //!
 //! In the private folder `<t>`, from the helper:
@@ -33,6 +34,7 @@
 //! |-----------------|------------------------------------------|
 //! | `beat.json`     | touched while it runs; stale = it died   |
 //! | `progress.json` | counts per volume                        |
+//! | `ready.json`    | a completed snapshot needs space         |
 //! | `<L>.dgs`       | the scan of volume L as a snapshot       |
 //! | `<L>.json`      | how that scan went                       |
 //! | `done.json`     | all volumes are finished                 |
@@ -42,11 +44,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use diskghost_core::{Progress, Snapshot};
-use diskly_core::scan::{run_per_disk, scan_root, ScanSummary};
+use diskly_core::scan::{run_per_disk, scan_root, ScanStatus, ScanSummary};
 use diskly_core::store::{remove_session_files, remove_session_folder, write_atomic};
 use diskly_core::volumes::{fixed_volumes, Volume};
 use serde::{Deserialize, Serialize};
@@ -207,6 +209,25 @@ impl Drop for PrivateFolder {
     }
 }
 
+/// Only the app can trim history. Ask once, when a completed snapshot needs
+/// writing. If the handshake fails, leave the volume for the app's fallback.
+fn wait_for_room(session: &Path, room: &Path, app_gone: impl Fn() -> bool) -> bool {
+    if room.exists() {
+        return true;
+    }
+    if std::fs::write(session.join("ready.json"), b"").is_err() {
+        return false;
+    }
+    let started = Instant::now();
+    while !room.exists() {
+        if app_gone() || started.elapsed() >= APP_TIMEOUT {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
 /// Run as the helper: `--mft-helper <folder> <token> <letters>`.
 pub fn serve(args: &[String]) -> i32 {
     let [dir, token, letters] = args else {
@@ -228,7 +249,6 @@ pub fn serve(args: &[String]) -> i32 {
     let Ok(folder) = PrivateFolder::create(&session) else {
         return 3;
     };
-    let out = |what: &str| session.join(what);
     let marker = |what: &str| dir.join(format!("{token}-{what}.json"));
 
     // The app starts touching its marker once the prompt has been answered, so
@@ -239,11 +259,36 @@ pub fn serve(args: &[String]) -> i32 {
         None => started.elapsed() > APP_TIMEOUT,
     };
 
+    scan_volumes(&session, volumes, marker, app_gone, |root, progress| {
+        scan_root(root, true, progress)
+    });
+
+    // Only this process can clean its folder, once the app has read the results.
+    while !marker("collected").exists() && !app_gone() {
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    remove_session_files(&session);
+    // Files go while the folder is locked. Removing the folder needs it unlocked,
+    // and removing a folder cannot follow a link.
+    drop(folder);
+    remove_session_folder(&session);
+    0
+}
+
+fn scan_volumes(
+    session: &Path,
+    volumes: Vec<Volume>,
+    marker: impl Fn(&str) -> PathBuf + Sync,
+    app_gone: impl Fn() -> bool + Sync,
+    scan: impl Fn(&Path, &Progress) -> (ScanSummary, Option<Snapshot>) + Sync,
+) {
+    let out = |what: &str| session.join(what);
     let jobs: Vec<(Volume, Progress, Arc<AtomicU8>)> = volumes
         .into_iter()
         .map(|v| (v, Progress::default(), Arc::new(AtomicU8::new(WAITING))))
         .collect();
     let finished = AtomicBool::new(false);
+    let room = OnceLock::new();
 
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -275,7 +320,15 @@ pub fn serve(args: &[String]) -> i32 {
             |(v, _, _)| v.physical_disk,
             |(v, progress, state)| {
                 state.store(SCANNING, Ordering::Relaxed);
-                let (summary, snapshot) = scan_root(&v.root, true, progress);
+                let (summary, snapshot) = scan(&v.root, progress);
+                let snapshot = snapshot.filter(|_| summary.status == ScanStatus::Complete);
+                if snapshot.is_some()
+                    && (v.identity.key().is_none()
+                        || !room.get_or_init(|| wait_for_room(session, &marker("room"), &app_gone)))
+                {
+                    state.store(DONE, Ordering::Relaxed);
+                    return;
+                }
                 write_result(
                     &out(&format!("{}.dgs", v.letter)),
                     &out(&format!("{}.json", v.letter)),
@@ -298,17 +351,6 @@ pub fn serve(args: &[String]) -> i32 {
         finished.store(true, Ordering::Relaxed);
     });
     touch(&out("done.json"));
-
-    // Only this process can clean its folder, once the app has read the results.
-    while !marker("collected").exists() && !app_gone() {
-        std::thread::sleep(Duration::from_millis(60));
-    }
-    remove_session_files(&session);
-    // Files go while the folder is locked. Removing the folder needs it unlocked,
-    // and removing a folder cannot follow a link.
-    drop(folder);
-    remove_session_folder(&session);
-    0
 }
 
 fn write_result(
@@ -425,6 +467,14 @@ impl Helper {
         touch(&self.marker("cancel"));
     }
 
+    pub fn needs_room(&self) -> bool {
+        self.result_file("ready.json").exists()
+    }
+
+    pub fn allow_writes(&self) -> bool {
+        std::fs::write(self.marker("room"), b"").is_ok()
+    }
+
     /// Say the results have been read, and give the helper a moment to clean up.
     pub fn finish(&self) {
         touch(&self.marker("collected"));
@@ -492,6 +542,36 @@ impl Drop for Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Helper {
+        /// Exercise the app side of the file protocol without starting a process.
+        pub fn simulated(dir: PathBuf) -> Self {
+            let token = random_token();
+            std::fs::create_dir_all(dir.join(&token)).unwrap();
+            Self {
+                dir,
+                token,
+                process: std::ptr::null_mut(),
+            }
+        }
+
+        pub fn simulate_scan(
+            &self,
+            volume: Volume,
+            scan: impl Fn(&Path, &Progress) -> (ScanSummary, Option<Snapshot>) + Sync + Send,
+        ) -> impl FnOnce() + Send {
+            let (dir, token) = (self.dir.clone(), self.token.clone());
+            move || {
+                scan_volumes(
+                    &dir.join(&token),
+                    vec![volume],
+                    |what| dir.join(format!("{token}-{what}.json")),
+                    || false,
+                    scan,
+                );
+            }
+        }
+    }
 
     #[test]
     fn tokens_are_32_hex_digits() {
